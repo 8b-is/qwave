@@ -774,4 +774,105 @@ final class BrowserBridgeScriptTests: XCTestCase {
         XCTAssertTrue(source.contains("window.chrome"))
         XCTAssertEqual(BrowserBridgeScript.messageHandlerName, "qwaveExtension")
     }
+
+    func testDecodesContentScriptCSS() throws {
+        let json = """
+            {
+              "name": "Sovereign Lens",
+              "version": "1.8.0",
+              "manifest_version": 3,
+              "permissions": ["storage", "activeTab"],
+              "action": { "default_popup": "popup.html" },
+              "content_scripts": [
+                {
+                  "matches": ["http://*/*", "https://*/*"],
+                  "css": ["lens-content.css"],
+                  "js": ["lens-core.js", "lens-content.js"],
+                  "run_at": "document_idle"
+                }
+              ]
+            }
+            """
+        let manifest = try JSONDecoder().decode(MV3Manifest.self, from: Data(json.utf8))
+        XCTAssertEqual(manifest.contentScripts.count, 1)
+        XCTAssertEqual(manifest.contentScripts[0].css, ["lens-content.css"])
+        XCTAssertEqual(manifest.contentScripts[0].js, ["lens-core.js", "lens-content.js"])
+    }
+
+    @MainActor
+    func testReconcileContentScriptsPreservesExistingScriptsAndInjectsCSS() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qwave-lens-reconcile-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let manifestJSON = """
+            {
+              "name": "Lens Reconcile",
+              "version": "1.0.0",
+              "manifest_version": 3,
+              "permissions": ["storage"],
+              "content_scripts": [
+                {
+                  "matches": ["https://*.example.com/*"],
+                  "css": ["lens.css"],
+                  "js": ["lens.js"],
+                  "run_at": "document_idle"
+                }
+              ]
+            }
+            """
+        try manifestJSON.write(to: dir.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
+        try "html { color-scheme: dark; }".write(to: dir.appendingPathComponent("lens.css"), atomically: true, encoding: .utf8)
+        try "window.__lensLoaded = true;".write(to: dir.appendingPathComponent("lens.js"), atomically: true, encoding: .utf8)
+
+        let defaultsName = "qwave.test.lens.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+
+        let host = WebExtensionHost(storageDirectory: dir, defaults: defaults)
+        try host.install(bundleDirectory: dir)
+
+        let controller = WKUserContentController()
+        let preservedShim = WKUserScript(
+            source: "window.__webAuthnShim = true;",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+        controller.addUserScript(preservedShim)
+
+        let addedExample = host.reconcileContentScripts(
+            into: controller,
+            for: URL(string: "https://docs.example.com/guide")!
+        )
+        XCTAssertEqual(addedExample.count, 2, "expected 1 style injector + 1 js script")
+        XCTAssertTrue(controller.userScripts.contains(where: { $0 === preservedShim }))
+        XCTAssertEqual(controller.userScripts.count, 4, "preserved + bridge + css + js")
+
+        let addedOther = host.reconcileContentScripts(
+            into: controller,
+            for: URL(string: "https://apple.com/")!
+        )
+        XCTAssertTrue(addedOther.isEmpty)
+        XCTAssertTrue(controller.userScripts.contains(where: { $0 === preservedShim }))
+        XCTAssertEqual(controller.userScripts.count, 2, "preserved + bridge remain after removing unmatched scripts")
+    }
+
+    @MainActor
+    func testSovereignLensBundleCompatibility() throws {
+        let lensDir = URL(fileURLWithPath: "/Users/peterlodri/workspace/dyad-mapping/browser-lens", isDirectory: true)
+        guard FileManager.default.fileExists(atPath: lensDir.appendingPathComponent("manifest.json").path) else {
+            return
+        }
+        let ext = try WebExtension.load(from: lensDir)
+        XCTAssertEqual(ext.manifest.manifestVersion, 3)
+        XCTAssertEqual(ext.manifest.popupPath, "popup.html")
+        XCTAssertEqual(ext.manifest.contentScripts.first?.css, ["lens-content.css"])
+        let scripts = ContentScriptEngine().resolveScripts(
+            for: URL(string: "https://8b.is/")!,
+            extensions: [ext]
+        )
+        XCTAssertEqual(scripts.count, 3, "lens-content.css + lens-core.js + lens-content.js")
+        XCTAssertTrue(scripts[0].source.contains("data-qwave-css"))
+    }
 }

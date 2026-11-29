@@ -35,6 +35,8 @@ public final class NavigationCoordinator: NSObject {
     public var onFaviconURL: ((URL) -> Void)?
     /// Start-page submit / markdown remember — handled by the app shell.
     public var onInternalAction: ((QwaveInternalAction) -> Void)?
+    /// Main-frame navigation allowed — used to reconcile per-URL MV3 content scripts.
+    public var onPrepareMainFrameNavigation: ((WKWebView, URL) -> Void)?
     /// Main-frame http(s) finished — Remember Everything hooks here.
     public var onMainFrameFinished: ((WKWebView, Tab) -> Void)?
 
@@ -268,6 +270,7 @@ extension NavigationCoordinator: WKNavigationDelegate {
             }
             switch LocalDocumentResolver.resolve(url) {
             case .file:
+                onPrepareMainFrameNavigation?(webView, url)
                 decisionHandler(.allow, preferences)
             case .htmlIndex(let file, let root):
                 decisionHandler(.cancel, preferences)
@@ -336,7 +339,10 @@ extension NavigationCoordinator: WKNavigationDelegate {
         // network page never loads with shields on but no lists attached — the
         // launch-gate guarantee. Steady state (already prepared) is synchronous.
         let controller = webView.configuration.userContentController
-        shields.applyListsThen(to: controller, forHost: host) {
+        shields.applyListsThen(to: controller, forHost: host) { [weak self, weak webView] in
+            if let url, let webView {
+                self?.onPrepareMainFrameNavigation?(webView, url)
+            }
             decisionHandler(.allow, preferences)
         }
     }

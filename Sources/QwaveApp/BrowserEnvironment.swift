@@ -85,6 +85,18 @@ final class BrowserEnvironment {
         hibernator = TabHibernator(factory: factory)
         hibernation = HibernationController(timeout: settings.hibernationTimeout)
         extensions = WebExtensionHost(storageDirectory: directory)
+        let lensCandidates: [URL] = [
+            ProcessInfo.processInfo.environment["QWAVE_LENS_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) },
+            directory.appendingPathComponent("extensions/sovereign-lens", isDirectory: true),
+            URL(fileURLWithPath: "/Users/peterlodri/workspace/dyad-mapping/browser-lens", isDirectory: true),
+        ].compactMap { $0 }
+        for candidate in lensCandidates {
+            let manifestURL = candidate.appendingPathComponent("manifest.json")
+            if FileManager.default.fileExists(atPath: manifestURL.path) {
+                _ = try? extensions.install(bundleDirectory: candidate)
+                break
+            }
+        }
         // Memory Wave is optional, but a nil store must not silently read as
         // "no memories". A malformed master key means the records are still on
         // disk and still sealed, and the key is left untouched rather than

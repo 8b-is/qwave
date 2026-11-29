@@ -77,6 +77,43 @@ public final class ContentScriptEngine: @unchecked Sendable {
                 let runAt = ContentScriptRunAt(rawValue: scriptSpec.runAt ?? "document_idle") ?? .documentIdle
                 let injectionTime = runAt.wkInjectionTime
 
+                for cssFile in scriptSpec.css {
+                    let fileURL = ext.bundleURL.appendingPathComponent(cssFile)
+                    guard let cssText = try? fileLoader(fileURL) else { continue }
+                    let encodedCSS = Self.encodeJSStringLiteral(cssText)
+                    let extLiteral = Self.encodeJSStringLiteral(ext.id)
+                    let pathLiteral = Self.encodeJSStringLiteral(cssFile)
+                    let styleSource = """
+                        // [Qwave Content Style: \(ext.id) - \(cssFile)]
+                        (() => {
+                          try {
+                            const parent = document.head || document.documentElement;
+                            if (!parent) return;
+                            const extId = \(extLiteral);
+                            const cssPath = \(pathLiteral);
+                            const existing = parent.querySelector('style[data-qwave-ext="' + extId + '"][data-qwave-css="' + cssPath + '"]');
+                            if (existing) { existing.textContent = \(encodedCSS); return; }
+                            const el = document.createElement('style');
+                            el.setAttribute('data-qwave-ext', extId);
+                            el.setAttribute('data-qwave-css', cssPath);
+                            el.textContent = \(encodedCSS);
+                            parent.appendChild(el);
+                          } catch (err) {
+                            console.error('[QwaveExtension][\(ext.id)] CSS error in \(cssFile):', err);
+                          }
+                        })();
+                        """
+                    results.append(
+                        InjectedContentScript(
+                            extensionID: ext.id,
+                            relativePath: cssFile,
+                            source: styleSource,
+                            injectionTime: injectionTime,
+                            forMainFrameOnly: false
+                        )
+                    )
+                }
+
                 for jsFile in scriptSpec.js {
                     let fileURL = ext.bundleURL.appendingPathComponent(jsFile)
                     guard let code = try? fileLoader(fileURL) else { continue }
@@ -131,5 +168,16 @@ public final class ContentScriptEngine: @unchecked Sendable {
             controller.addUserScript(userScript)
             return userScript
         }
+    }
+
+    private static func encodeJSStringLiteral(_ value: String) -> String {
+        guard JSONSerialization.isValidJSONObject([value]),
+            let data = try? JSONSerialization.data(withJSONObject: [value]),
+            let json = String(data: data, encoding: .utf8),
+            json.count > 2
+        else { return "\"\"" }
+        return String(json.dropFirst().dropLast())
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
     }
 }

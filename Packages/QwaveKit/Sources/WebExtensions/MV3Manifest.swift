@@ -15,18 +15,29 @@ public struct MV3Manifest: Codable, Equatable, Sendable {
     public struct ContentScript: Codable, Equatable, Sendable {
         public var matches: [String]
         public var js: [String]
+        public var css: [String]
         public var runAt: String?
 
         enum CodingKeys: String, CodingKey {
             case matches
             case js
+            case css
             case runAt = "run_at"
         }
 
-        public init(matches: [String], js: [String], runAt: String? = nil) {
+        public init(matches: [String], js: [String] = [], css: [String] = [], runAt: String? = nil) {
             self.matches = matches
             self.js = js
+            self.css = css
             self.runAt = runAt
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            matches = try container.decode([String].self, forKey: .matches)
+            js = try container.decodeIfPresent([String].self, forKey: .js) ?? []
+            css = try container.decodeIfPresent([String].self, forKey: .css) ?? []
+            runAt = try container.decodeIfPresent(String.self, forKey: .runAt)
         }
     }
 

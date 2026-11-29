@@ -442,6 +442,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate {
         coordinator.onMainFrameFinished = { [weak self] webView, finishedTab in
             self?.autoRememberIfNeeded(webView: webView, tab: finishedTab)
         }
+        coordinator.onPrepareMainFrameNavigation = { [weak self] webView, url in
+            self?.environment.extensions.reconcileContentScripts(
+                into: webView.configuration.userContentController,
+                for: url
+            )
+        }
         coordinator.onFaviconURL = { [weak self, weak tab] iconURL in
             guard let self, let tab else { return }
             self.faviconLoader.load(

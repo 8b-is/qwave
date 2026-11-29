@@ -2909,7 +2909,7 @@ fn render_flight_globe_html() -> String {
     --cyan: #00f0ff;
     --mint: #62e6c9;
     --gold: #e8b05c;
-    --violet: #b48bff;
+    --teal: #4ecdc4;
     --text: #eef6ff;
     --muted: #8ea4c8;
   }
@@ -3027,7 +3027,7 @@ fn render_flight_globe_html() -> String {
   }
   .progress-fill {
     height: 100%; border-radius: 99px;
-    background: linear-gradient(90deg, var(--violet), var(--cyan), var(--mint));
+    background: linear-gradient(90deg, var(--teal), var(--cyan), var(--mint));
     box-shadow: 0 0 12px var(--cyan);
     transition: width 0.6s ease;
   }
@@ -3174,7 +3174,7 @@ fn render_flight_globe_html() -> String {
     <div class="card-label"><span>❄️ Outside Air &amp; ETA</span><span id="valTempF">-6 °F</span></div>
     <div class="gauge-big"><span id="valTempC">-21</span><span class="unit">°C</span></div>
     <div class="gauge-pq" id="valEta">ETA: 09:20 · Leg 2 Active</div>
-    <div class="bar-mini"><div style="width:100%;background:linear-gradient(90deg,var(--violet),var(--gold));"></div></div>
+    <div class="bar-mini"><div style="width:100%;background:linear-gradient(90deg,var(--teal),var(--gold));"></div></div>
   </div>
 </div>
 
@@ -5603,7 +5603,7 @@ fn render_full_page(
     }}
     body.qwave-hud-mode .md-body h1 {{
       font-size: 1.85rem;
-      background: linear-gradient(90deg, #00f0ff, #62e6c9, #cba6f7, #ffd584);
+      background: linear-gradient(90deg, #00f0ff, #62e6c9, #4ecdc4, #ffd584);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       border-bottom: 1px solid rgba(0, 240, 255, 0.25);

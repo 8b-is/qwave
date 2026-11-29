@@ -1009,7 +1009,7 @@ pub fn render_status_tui_frame(snap: &HudSnapshot) -> String {
     // 24-bit TrueColor Qwave Constellation Ink Palette
     let c_cyan = "\x1b[1;38;2;0;240;255m";
     let c_teal = "\x1b[1;38;2;98;230;201m";
-    let c_violet = "\x1b[1;38;2;203;166;247m";
+    let c_emerald = "\x1b[1;38;2;46;204;113m";
     let c_amber = "\x1b[1;38;2;232;176;92m";
     let c_pink = "\x1b[1;38;2;255;158;219m";
     let c_slate = "\x1b[38;2;142;178;210m";
@@ -1035,7 +1035,7 @@ pub fn render_status_tui_frame(snap: &HudSnapshot) -> String {
         snap.grain_samples
     ));
     out.push_str(&format!(
-        "  🎵 Vocal F0: {c_teal}{} Hz{c_rst} (Rational p/q: {c_cyan}{}/{} Hz{c_rst} │ Profile p/q: {c_violet}{}/{} Hz{c_rst})\n",
+        "  🎵 Vocal F0: {c_teal}{} Hz{c_rst} (Rational p/q: {c_cyan}{}/{} Hz{c_rst} │ Profile p/q: {c_emerald}{}/{} Hz{c_rst})\n",
         snap.f0_hz,
         snap.f0_pq.num,
         snap.f0_pq.den,
@@ -7881,7 +7881,7 @@ pub fn render_enthea_vaked_html() -> String {
     fireDrop(false);
   });
 
-  const kaleidoBtn = mkQuickBtn("⬡ Lens: Auto", "#b48bff", "#b48bff", () => {
+  const kaleidoBtn = mkQuickBtn("⬡ Lens: Auto", "#00e5ff", "#00e5ff", () => {
     const nextW = (S.wall + 3) % WALLPAPERS.length;
     setWall(nextW);
     kaleidoBtn.textContent = nextW > 0 ? ("⬡ Lens: " + WALLPAPERS[nextW]) : "⬡ Lens: Auto";
@@ -7953,7 +7953,7 @@ pub fn render_enthea_vaked_html() -> String {
     { label: "V1", hex: "#38f2c2", rgb: [56, 242, 194] },
     { label: "V2", hex: "#ff5c93", rgb: [255, 92, 147] },
     { label: "V3", hex: "#00f0ff", rgb: [0, 240, 255] },
-    { label: "V4", hex: "#b48bff", rgb: [180, 139, 255] }
+    { label: "V4", hex: "#4ecdc4", rgb: [78, 205, 196] }
   ];
   const pxSmooth64B = new Array(64).fill(0);
   const pxSmooth64V = new Array(64).fill(0);
@@ -8707,7 +8707,7 @@ header{display:flex;align-items:center;justify-content:space-between;padding:10p
 button,select{background:#121826;color:#e6edf3;border:1px solid #2b3854;padding:6px 11px;border-radius:6px;font-family:inherit;font-size:12px;cursor:pointer}
 button:hover,select:hover{border-color:#62e6c9;color:#62e6c9}
 button.active{background:#1b2e3b;border-color:#00f0ff;color:#00f0ff;font-weight:700}
-button.audio-btn{background:#2a1829;border-color:#ff79c6;color:#ff79c6;font-weight:700}
+button.audio-btn{background:#0e2530;border-color:#00e5ff;color:#00e5ff;font-weight:700}
 button.audio-btn.playing{background:#182e26;border-color:#62e6c9;color:#62e6c9}
 .feel-bar{display:flex;align-items:center;gap:8px;background:#0e1422;border:1px solid #22304a;padding:3px 10px;border-radius:8px}
 .feel-lbl{display:flex;align-items:center;gap:4px;font-size:11px;color:#8ab4c8}
@@ -8715,7 +8715,7 @@ button.audio-btn.playing{background:#182e26;border-color:#62e6c9;color:#62e6c9}
 .feel-val{min-width:30px;text-align:right;font-size:10px;color:#62e6c9}
 button.auto-btn{background:#12282a;border-color:#38f2c2;color:#38f2c2;font-weight:700;padding:4px 9px;font-size:11px}
 button.auto-btn.off{background:#151a28;border-color:#3b4d6b;color:#7c8ea8;font-weight:400}
-button.reset-btn{background:#261428;border-color:#ff79c6;color:#ff92d0;font-weight:700;padding:4px 10px;font-size:11px}
+button.reset-btn{background:#241c0d;border-color:#f39c12;color:#ffd584;font-weight:700;padding:4px 10px;font-size:11px}
 button.reset-btn.active{background:#12322b;border-color:#38f2c2;color:#38f2c2;box-shadow:0 0 12px #38f2c266}
 main{flex:1;display:flex;position:relative;overflow:hidden}
 #viz-pane{flex:1;position:relative;height:100%}
@@ -8725,14 +8725,14 @@ canvas{width:100%;height:100%;display:block}
 #md-pane{flex:1;height:100%;overflow-y:auto;padding:28px 36px;background:#070910;border-left:1px solid #1e2638;line-height:165%;display:none}
 #md-pane h1{color:#62e6c9;font-size:26px;margin-bottom:14px;border-bottom:1px solid #1e2638;padding-bottom:8px}
 #md-pane h2{color:#e8b05c;font-size:20px;margin:18px 0 10px}
-#md-pane h3{color:#b48bff;font-size:16px;margin:14px 0 8px}
+#md-pane h3{color:#00e5ff;font-size:16px;margin:14px 0 8px}
 #md-pane p,#md-pane li{color:#d0d8e8;font-size:15px;margin-bottom:8px}
 #md-pane ul,#md-pane ol{padding-left:22px;margin-bottom:12px}
 #md-pane code{background:#121826;color:#00f0ff;padding:2px 6px;border-radius:4px;font-size:13px}
 #md-pane pre{background:#0c101a;border:1px solid #1e2638;padding:14px;border-radius:8px;overflow-x:auto;margin:12px 0}
 #md-pane blockquote,.qwave-alert{background:#101624;border-left:4px solid #62e6c9;padding:12px 16px;border-radius:6px;margin:12px 0}
 footer{display:flex;align-items:center;justify-content:space-between;padding:8px 18px;background:#0a0d16;border-top:1px solid #1e2638;font-size:12px;color:#9aa7bd;z-index:20;flex-wrap:wrap;gap:8px}
-.dyad-verse{color:#b48bff;font-style:italic}
+.dyad-verse{color:#4ecdc4;font-style:italic}
 body.no-text header,body.no-text footer{display:none!important}
 #zen-exit-btn{position:fixed;top:12px;right:16px;z-index:50;display:none;opacity:0;transition:opacity 250ms ease;background:#09121ecc;border:1px solid #62e6c9;color:#62e6c9;padding:6px 12px;border-radius:10px;font-size:11px;font-weight:700}
 body.no-text #zen-exit-btn{display:block}
@@ -9165,7 +9165,7 @@ const VOCAL_EMO_SECTORS = [
   { name: "Intimate", color: "#52d1dc" },
   { name: "Tender",   color: "#5c9ce6" },
   { name: "Longing",  color: "#8a78e8" },
-  { name: "Velvet",   color: "#b48bff" },
+  { name: "Velvet",   color: "#4ecdc4" },
   { name: "Raw Edge", color: "#e66cb2" },
   { name: "Belting",  color: "#ff5c93" },
   { name: "Soaring",  color: "#00f0ff" }
@@ -9180,12 +9180,12 @@ const MUSIC_EMO_SECTORS = [
   { name: "Passion",    color: "#80ffdb" },
   { name: "384kHz Air", color: "#00f0ff" }
 ];
-// 4 Diarized Singer Palette Slots (Zero Orange: Mint-Cyan, Rose-Magenta, Electric-Cyan, Starlight-Violet)
+// 4 Diarized Singer Palette Slots (Mint-Cyan, Amber-Gold, Electric-Cyan, Emerald-Teal)
 const SINGER_PALETTE = [
   { label: "V1", hex: "#38f2c2", halo: "#38f2c299", rgb: [56, 242, 194] },
   { label: "V2", hex: "#ff5c93", halo: "#ff5c9399", rgb: [255, 92, 147] },
   { label: "V3", hex: "#00f0ff", halo: "#00f0ff99", rgb: [0, 240, 255] },
-  { label: "V4", hex: "#b48bff", halo: "#b48bff99", rgb: [180, 139, 255] }
+  { label: "V4", hex: "#4ecdc4", halo: "#4ecdc499", rgb: [78, 205, 196] }
 ];
 const singerDotX = [0, 0, 0, 0];
 const singerDotY = [0, 0, 0, 0];
@@ -9425,9 +9425,9 @@ function drawEmotionWheel(cxW, cyW, radW, titleStr, sectors, dotXNorm, dotYNorm,
   ctx.closePath();
   ctx.stroke();
 
-  // OfficialIncubo fische Antipodal Elliptical Wave Ring (phi and phi + pi, complementary cyan & violet)
+  // Antipodal Elliptical Wave Ring (phi and phi + pi, complementary cyan & amber)
   for (let side = 0; side < 2; side++) {
-    ctx.strokeStyle = side === 0 ? "#38f2c266" : "#b48bff66";
+    ctx.strokeStyle = side === 0 ? "#38f2c266" : "#ff9f1c66";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let i = 0; i < 32; i++) {
@@ -9451,7 +9451,7 @@ function drawEmotionWheel(cxW, cyW, radW, titleStr, sectors, dotXNorm, dotYNorm,
     ctx.arc(cxW, cyW, shockR, 0, Math.PI * 2);
     ctx.stroke();
     if (shockR > 12) {
-      ctx.strokeStyle = "#b48bff66";
+      ctx.strokeStyle = "#4ecdc466";
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(cxW, cyW, Math.floor((shockR * 2) / 3), 0, Math.PI * 2);
@@ -10037,7 +10037,7 @@ function drawFrame() {
       const bT = Math.min(4095, Math.floor((tc * 4095) / ternCols));
       const vT = buckets4096[bT];
       const deltaT = vT - (buckets4096[Math.max(0, bT - 64)] || 0);
-      // Classify into Balanced Ternary {-1: Violet #a78bfa, 0: Slate #64748b, +1: Cyan #22d3ee}
+      // Classify into Balanced Ternary {-1: Amber #ff9f1c, 0: Slate #64748b, +1: Cyan #22d3ee}
       const trit = deltaT > 36 ? 1 : (deltaT < -36 ? -1 : 0);
       const tx = padL + tc * ternStep + Math.floor(ternStep / 2);
       const ty = specTop + 10 - (trit * 4);
@@ -10382,7 +10382,7 @@ function drawFrame() {
       const trit = ((tick + t * 7 + hz) % 3) - 1;
       const bx = cx + t * 22;
       const bh = trit * 42;
-      ctx.fillStyle = trit > 0 ? "#62e6c9" : (trit < 0 ? "#ff79c6" : "#b48bff");
+      ctx.fillStyle = trit > 0 ? "#62e6c9" : (trit < 0 ? "#ff9f1c" : "#00e5ff");
       ctx.fillRect(bx - 7, cy - (bh > 0 ? bh : 0), 14, Math.abs(bh) + 6);
     }
   } else if (drawMode === 9) {

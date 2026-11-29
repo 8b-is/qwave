@@ -26,6 +26,8 @@ public final class WebExtensionHost {
     public let contentScriptEngine: ContentScriptEngine
 
     private let storageDirectory: URL
+    private var installedBridgeScripts: [ObjectIdentifier: ObjectIdentifier] = [:]
+    private var installedContentScripts: [ObjectIdentifier: Set<ObjectIdentifier>] = [:]
 
     public init(storageDirectory: URL, defaults: Foundation.UserDefaults = .standard) {
         self.storageDirectory = storageDirectory
@@ -47,6 +49,12 @@ public final class WebExtensionHost {
     /// page script.
     public func installBridge(into controller: WKUserContentController) {
         guard !registry.extensions.isEmpty else { return }
+        let controllerKey = ObjectIdentifier(controller)
+        if let existingBridgeID = installedBridgeScripts[controllerKey],
+            controller.userScripts.contains(where: { ObjectIdentifier($0) == existingBridgeID })
+        {
+            return
+        }
         controller.removeScriptMessageHandler(
             forName: BrowserBridgeScript.messageHandlerName,
             contentWorld: ExtensionContentWorld.isolated
@@ -63,6 +71,37 @@ public final class WebExtensionHost {
             in: ExtensionContentWorld.isolated
         )
         controller.addUserScript(script)
+        installedBridgeScripts[controllerKey] = ObjectIdentifier(script)
+    }
+
+    /// Reconciles MV3 `content_scripts` (`css` + `js`) for a committed or
+    /// upcoming main-frame URL while preserving non-extension user scripts
+    /// (WebAuthn, PasswordCapture, ArticleExtractor, content blockers, and the
+    /// shared `browser.*` bridge). Fixes issue #76.
+    @discardableResult
+    public func reconcileContentScripts(
+        into controller: WKUserContentController,
+        for url: URL?
+    ) -> [WKUserScript] {
+        let controllerKey = ObjectIdentifier(controller)
+        if let previous = installedContentScripts[controllerKey], !previous.isEmpty {
+            let preserved = controller.userScripts.filter { !previous.contains(ObjectIdentifier($0)) }
+            controller.removeAllUserScripts()
+            for script in preserved {
+                controller.addUserScript(script)
+            }
+            installedContentScripts[controllerKey] = nil
+        }
+
+        guard !registry.extensions.isEmpty, let url else { return [] }
+        installBridge(into: controller)
+        let added = contentScriptEngine.installContentScripts(
+            into: controller,
+            for: url,
+            extensions: registry.extensions
+        )
+        installedContentScripts[controllerKey] = Set(added.map(ObjectIdentifier.init))
+        return added
     }
 
     /// Resolves matching content scripts for inspection or testing.
