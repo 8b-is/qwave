@@ -14,6 +14,7 @@ pub mod i1_soul;
 pub mod markdown;
 pub mod mem16;
 pub mod mesh;
+pub mod office;
 pub mod papers;
 pub mod phoenix;
 pub mod phoenix_sound;

@@ -379,6 +379,7 @@ fn render_pdf_dock(content: &str) -> String {
     let mut src = String::new();
     let mut pages = String::from("1");
     let mut title = String::from("PDF Document");
+    let mut default_mode = String::from("reader");
     for line in content.lines() {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("src=") {
@@ -387,28 +388,39 @@ fn render_pdf_dock(content: &str) -> String {
             pages = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("title=") {
             title = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("default_mode=") {
+            default_mode = v.trim().to_ascii_lowercase();
         }
     }
     let safe_src = safe_href(&src).unwrap_or_default();
     let esc_src = escape(&safe_src);
     let esc_pages = escape(&pages);
     let esc_title = escape(&title);
+    let show_canvas_init = default_mode == "split" || default_mode == "canvas";
+    let reader_active = if default_mode == "reader" { " active" } else { "" };
+    let split_active = if default_mode == "split" { " active" } else { "" };
+    let canvas_active = if default_mode == "canvas" { " active" } else { "" };
+    let canvas_style = if show_canvas_init {
+        "display:block"
+    } else {
+        "display:none"
+    };
     format!(
-        "<div class=\"qwave-carousel qwave-pdf-dock\" data-pdf-dock data-pdf-src=\"{esc_src}\">\
+        "<div class=\"qwave-carousel qwave-pdf-dock\" data-pdf-dock data-pdf-src=\"{esc_src}\" data-pdf-default-mode=\"{default_mode}\">\
          <div class=\"qwave-carousel-bar\">\
            <span class=\"qwave-carousel-badge\">📄 SOVEREIGN PDF STUDIO · <strong>{esc_pages} PAGES</strong></span>\
            <div class=\"qwave-carousel-nav\">\
              <button type=\"button\" class=\"escape-btn carousel-btn\" data-pdf-mode=\"summary\">⚡ Summary (For You)</button>\
              <button type=\"button\" class=\"escape-btn carousel-btn\" data-pdf-mode=\"phoenix\">🔥 PhoeniX'd (High-Res)</button>\
-             <button type=\"button\" class=\"escape-btn carousel-btn active\" data-pdf-mode=\"reader\">📖 Full Reader</button>\
-             <button type=\"button\" class=\"escape-btn carousel-btn\" data-pdf-mode=\"split\">🌗 Split (PDF + Reader)</button>\
-             <button type=\"button\" class=\"escape-btn carousel-btn\" data-pdf-mode=\"canvas\">📄 Original PDF</button>\
+             <button type=\"button\" class=\"escape-btn carousel-btn{reader_active}\" data-pdf-mode=\"reader\">📖 Full Reader</button>\
+             <button type=\"button\" class=\"escape-btn carousel-btn{split_active}\" data-pdf-mode=\"split\">🌗 Split (PDF + Reader)</button>\
+             <button type=\"button\" class=\"escape-btn carousel-btn{canvas_active}\" data-pdf-mode=\"canvas\">📄 Original PDF</button>\
              <button type=\"button\" class=\"escape-btn carousel-btn btn-alexiai\" data-pdf-listen-summary>🔊 Listen: For You</button>\
              <button type=\"button\" class=\"escape-btn carousel-btn btn-alexiai\" data-pdf-listen>🔊 Listen All</button>\
            </div>\
          </div>\
-         <div class=\"qwave-pdf-canvas-wrap\" data-pdf-canvas-wrap style=\"display:none\">\
-           <iframe class=\"qwave-pdf-frame\" data-pdf-frame src=\"{esc_src}#view=FitH\" title=\"{esc_title}\"></iframe>\
+         <div class=\"qwave-pdf-canvas-wrap\" data-pdf-canvas-wrap style=\"{canvas_style}\">\
+           <iframe class=\"qwave-pdf-frame\" data-pdf-frame src=\"{esc_src}#view=FitH\" title=\"{esc_title}\" style=\"width:100%;min-height:74vh;border:none\"></iframe>\
          </div>\
          </div>"
     )
@@ -417,6 +429,7 @@ fn render_pdf_dock(content: &str) -> String {
 fn render_media_dock(content: &str) -> String {
     let mut src = String::new();
     let mut phoenix_src = String::new();
+    let mut fallback_src = String::new();
     let mut kind = String::from("audio");
     let mut duration = String::from("0:00");
     let mut title = String::from("Media Stream");
@@ -426,6 +439,8 @@ fn render_media_dock(content: &str) -> String {
             src = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("phoenix_src=") {
             phoenix_src = v.trim().to_string();
+        } else if let Some(v) = t.strip_prefix("fallback_src=") {
+            fallback_src = v.trim().to_string();
         } else if let Some(v) = t.strip_prefix("kind=") {
             kind = v.trim().to_ascii_lowercase();
         } else if let Some(v) = t.strip_prefix("duration=") {
@@ -436,8 +451,10 @@ fn render_media_dock(content: &str) -> String {
     }
     let safe_src = safe_href(&src).unwrap_or_default();
     let safe_phoenix = safe_href(&phoenix_src).unwrap_or_else(|| safe_src.clone());
+    let safe_fallback = safe_href(&fallback_src).unwrap_or_default();
     let esc_src = escape(&safe_src);
     let esc_phoenix = escape(&safe_phoenix);
+    let esc_fallback = escape(&safe_fallback);
     let esc_duration = escape(&duration);
     let esc_title = escape(&title);
     let is_video = kind == "video";
@@ -448,8 +465,15 @@ fn render_media_dock(content: &str) -> String {
         "SOVEREIGN AUDIO + PHOENIX 768kHz STUDIO"
     };
     let player_html = if is_video {
+        let onerror_attr = if !esc_fallback.is_empty() {
+            format!(
+                " data-fallback-src=\"{esc_fallback}\" onerror=\"if(!this.dataset.qwaveFallbackTried){{this.dataset.qwaveFallbackTried='1';this.src=this.dataset.fallbackSrc;this.load();}}\""
+            )
+        } else {
+            String::new()
+        };
         format!(
-            "<video class=\"qwave-media-player\" data-media-player data-orig-src=\"{esc_src}\" data-phoenix-src=\"{esc_phoenix}\" src=\"{esc_src}\" controls preload=\"metadata\" style=\"width:100%;max-height:540px;background:#05080f;display:block\"></video>"
+            "<video class=\"qwave-media-player\" data-media-player data-orig-src=\"{esc_src}\" data-phoenix-src=\"{esc_phoenix}\"{onerror_attr} src=\"{esc_src}\" controls playsinline preload=\"metadata\" style=\"width:100%;max-height:78vh;background:#05080f;display:block\"></video>"
         )
     } else {
         format!(

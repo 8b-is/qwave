@@ -1,0 +1,13 @@
+# Overlay for direct Linux Desktop 4K Display + PipeWire/PulseAudio passthrough
+# Usage: xhost +local:docker && docker compose -f container/docker-compose.yml -f container/docker-compose.dri.yml -f container/docker-compose.desktop.yml up
+services:
+  qwave:
+    environment:
+      QWAVE_DISPLAY_MODE: ${QWAVE_DISPLAY_MODE:-x11}
+      QWAVE_VNC: "0"
+      DISPLAY: ${DISPLAY:-:0}
+      WAYLAND_DISPLAY: ${WAYLAND_DISPLAY:-}
+      PULSE_SERVER: unix:/tmp/pulse-native
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/pulse/native:/tmp/pulse-native:ro

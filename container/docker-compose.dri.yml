@@ -1,0 +1,11 @@
+# Overlay for Intel / AMD / ARM64 (Apple Silicon VirGL/Venus, RPi5 V3D, Mali, Adreno) GPU via /dev/dri
+# Usage: docker compose -f container/docker-compose.yml -f container/docker-compose.dri.yml up -d
+services:
+  qwave:
+    environment:
+      QWAVE_GPU_MODE: ${QWAVE_GPU_MODE:-auto}
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render

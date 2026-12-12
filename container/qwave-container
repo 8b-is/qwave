@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# qwave-container — One-command launcher & multi-arch builder for Qwave 4K GPU Linux Container
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CONTAINER_NAME="${QWAVE_CONTAINER_NAME:-qwave-sovereign}"
+IMAGE_TAG="${QWAVE_IMAGE:-qwave:studio}"
+TARGET="${QWAVE_BUILD_TARGET:-studio}"
+
+# Auto-select docker or podman
+if command -v docker >/dev/null 2>&1; then
+  ENGINE="docker"
+elif command -v podman >/dev/null 2>&1; then
+  ENGINE="podman"
+else
+  echo "error: neither docker nor podman found in PATH" >&2
+  exit 1
+fi
+
+compose_files=(-f "$SCRIPT_DIR/docker-compose.yml")
+
+detect_gpu_overlays() {
+  local mode="${QWAVE_GPU_MODE:-auto}"
+  if [ "$mode" = "software" ]; then
+    return
+  fi
+  if [ "$mode" = "nvidia" ] || { [ "$mode" = "auto" ] && [ -e /dev/nvidia0 ] && command -v nvidia-smi >/dev/null 2>&1; }; then
+    compose_files+=(-f "$SCRIPT_DIR/docker-compose.nvidia.yml")
+    return
+  fi
+  if [ "$mode" = "dri" ] || { [ "$mode" = "auto" ] && [ -d /dev/dri ]; }; then
+    compose_files+=(-f "$SCRIPT_DIR/docker-compose.dri.yml")
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+qwave-container — Qwave Sovereign 4K GPU Linux Container (amd64 + arm64)
+
+Commands:
+  build             Build default 'studio' image (Browser + AI Control + Video + PDF + MD + TeX + Office)
+  build-slim        Build ultra-tight 'slim' image (without LibreOffice / TeX Live)
+  build-multiarch   Build multi-arch linux/amd64 + linux/arm64 via docker buildx
+                    (set QWAVE_PUSH_TAG=ghcr.io/.../qwave:studio to push)
+  up [workspace]    Start 4K GPU container (auto-detects NVIDIA CDI, /dev/dri, or CPU fallback)
+  up-desktop [dir]  Start attaching directly to host Linux X11/Wayland 4K display
+  down              Stop and remove container
+  status            Show container health, endpoints, and live GPU info
+  logs              Follow container logs
+  ctl <args...>     Run qwave-ctl commands against the running container
+  mcp               Attach stdio MCP bridge (`docker exec -i qwave-sovereign qwave --mcp`)
+  shell             Open interactive shell inside the running container
+
+Environment overrides:
+  QWAVE_WIDTH=3840 QWAVE_HEIGHT=2160 QWAVE_ZOOM_PCT=100
+  QWAVE_GPU_MODE=auto|nvidia|dri|vulkan|software
+  QWAVE_VNC=1|0  QWAVE_API_TOKEN=<secret>  QWAVE_HOST_BIND=127.0.0.1
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  build)
+    exec "$ENGINE" build -f "$SCRIPT_DIR/Dockerfile" --target "$TARGET" -t "$IMAGE_TAG" "$REPO_ROOT"
+    ;;
+  build-slim)
+    exec "$ENGINE" build -f "$SCRIPT_DIR/Dockerfile" --target slim -t qwave:slim "$REPO_ROOT"
+    ;;
+  build-multiarch)
+    PUSH_TAG="${QWAVE_PUSH_TAG:-}"
+    if [ -n "$PUSH_TAG" ]; then
+      exec docker buildx build --platform linux/amd64,linux/arm64 \
+        -f "$SCRIPT_DIR/Dockerfile" --target "$TARGET" -t "$PUSH_TAG" --push "$REPO_ROOT"
+    else
+      exec docker buildx build --platform linux/amd64,linux/arm64 \
+        -f "$SCRIPT_DIR/Dockerfile" --target "$TARGET" -t "$IMAGE_TAG" "$REPO_ROOT"
+    fi
+    ;;
+  up)
+    if [ "${1:-}" != "" ]; then
+      export QWAVE_WORKSPACE="$(cd "$1" && pwd)"
+    fi
+    detect_gpu_overlays
+    "$ENGINE" compose "${compose_files[@]}" up -d
+    echo ""
+    echo "Qwave 4K Sovereign Container started (${QWAVE_WIDTH:-3840}x${QWAVE_HEIGHT:-2160}):"
+    echo "  Studio & HTTP MCP : http://${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_STUDIO_PORT:-42123}/  (POST /mcp)"
+    echo "  AI Control REST   : http://${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_CONTROL_PORT:-42124}/api/agent/state"
+    echo "  CDP DevTools      : http://${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_CDP_HOST_PORT:-9222}/json/version"
+    echo "  Live 4K noVNC     : http://${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_NOVNC_PORT:-6080}/vnc.html?resize=scale"
+    ;;
+  up-desktop)
+    if [ "${1:-}" != "" ]; then
+      export QWAVE_WORKSPACE="$(cd "$1" && pwd)"
+    fi
+    detect_gpu_overlays
+    compose_files+=(-f "$SCRIPT_DIR/docker-compose.desktop.yml")
+    exec "$ENGINE" compose "${compose_files[@]}" up
+    ;;
+  down)
+    exec "$ENGINE" compose -f "$SCRIPT_DIR/docker-compose.yml" down
+    ;;
+  status)
+    exec "$SCRIPT_DIR/qwave-ctl" health
+    ;;
+  logs)
+    exec "$ENGINE" logs -f "$CONTAINER_NAME"
+    ;;
+  ctl)
+    exec "$SCRIPT_DIR/qwave-ctl" "$@"
+    ;;
+  mcp)
+    exec "$ENGINE" exec -i "$CONTAINER_NAME" /usr/local/bin/qwave --mcp
+    ;;
+  shell)
+    exec "$ENGINE" exec -it "$CONTAINER_NAME" /bin/bash
+    ;;
+  *)
+    usage
+    ;;
+esac

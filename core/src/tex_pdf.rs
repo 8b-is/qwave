@@ -2988,6 +2988,11 @@ pub fn format_media_to_markdown(
     out.push("```qwave-media".to_string());
     out.push(format!("src={asset_url}"));
     out.push(format!("phoenix_src={phoenix_url}"));
+    if extract.is_video {
+        if let Some(rest) = asset_url.strip_prefix("/asset?path=") {
+            out.push(format!("fallback_src=/api/media/stream?path={rest}"));
+        }
+    }
     out.push(format!("kind={kind_str}"));
     out.push(format!("duration={dur_str}"));
     out.push(format!("title={display_title}"));

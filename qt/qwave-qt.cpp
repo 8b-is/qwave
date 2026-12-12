@@ -31,11 +31,15 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QScreen>
 #include <QShortcut>
+#include <QTabBar>
+#include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVBoxLayout>
+#include <QWebEngineDownloadRequest>
 #include <QWebEngineHistory>
 #include <QWebEnginePage>
 #include <QWebEnginePermission>
@@ -46,7 +50,11 @@
 #include <QWebEngineView>
 #include <QWebEngineWebAuthUxRequest>
 #include <QWidget>
+#include <functional>
 #include <memory>
+#include <vector>
+
+#include "qwave_agent_server.hpp"
 
 static QString passkeyPlatformInitScript() {
     return QStringLiteral(R"JS(
@@ -487,9 +495,26 @@ public:
         });
     }
 
+    std::function<QWebEnginePage *(WebWindowType)> onCreateWindow;
+    std::function<void(int, const QString &, int, const QString &)> onConsoleLog;
+
 protected:
-    QWebEnginePage *createWindow(WebWindowType /*type*/) override {
+    QWebEnginePage *createWindow(WebWindowType type) override {
+        if (onCreateWindow) {
+            if (QWebEnginePage *p = onCreateWindow(type)) {
+                return p;
+            }
+        }
         return this;
+    }
+
+    void javaScriptConsoleMessage(JavaScriptConsoleMessageLevel level,
+                                  const QString &message,
+                                  int lineNumber,
+                                  const QString &sourceID) override {
+        if (onConsoleLog) {
+            onConsoleLog(static_cast<int>(level), message, lineNumber, sourceID);
+        }
     }
 
     bool acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame) override {
@@ -597,6 +622,34 @@ static QString resolveDeltaAirlinesUrl(const QString &lowerInput) {
     return QStringLiteral("https://www.delta.com/");
 }
 
+static QString findQwaveBinary() {
+    const QByteArray envBin = qgetenv("QWAVE_BIN");
+    if (!envBin.isEmpty() && QFileInfo::exists(QString::fromUtf8(envBin))) {
+        return QString::fromUtf8(envBin);
+    }
+    const QByteArray homeEnv = qgetenv("HOME");
+    const QString homeDir = homeEnv.isEmpty() ? QStringLiteral("/home/hue") : QString::fromUtf8(homeEnv);
+    const QStringList candidates = {
+        homeDir + QStringLiteral("/.local/bin/qwave"),
+        QStringLiteral("/usr/local/bin/qwave"),
+        QStringLiteral("/usr/bin/qwave"),
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo::exists(c)) return c;
+    }
+    return QStringLiteral("qwave");
+}
+
+static QString studioBaseUrlFromEnv() {
+    const QByteArray envUrl = qgetenv("QWAVE_STUDIO_URL");
+    if (!envUrl.isEmpty()) {
+        QString s = QString::fromUtf8(envUrl).trimmed();
+        while (s.endsWith(QLatin1Char('/'))) s.chop(1);
+        return s;
+    }
+    return QStringLiteral("http://127.0.0.1:42123");
+}
+
 static QUrl resolveUserNavigationInput(const QString &rawInput, const QUrl &homeUrl) {
     QString s = rawInput.trimmed();
     if (s.isEmpty() || s.compare("hud", Qt::CaseInsensitive) == 0 || s.compare("home", Qt::CaseInsensitive) == 0) {
@@ -629,11 +682,11 @@ static QUrl resolveUserNavigationInput(const QString &rawInput, const QUrl &home
         s = homeDir + s.mid(1);
     }
     if (s.startsWith('/')) {
-        const QString qwaveBin = QFileInfo::exists(QStringLiteral("/home/hue/.local/bin/qwave"))
-            ? QStringLiteral("/home/hue/.local/bin/qwave")
-            : QStringLiteral("/usr/local/bin/qwave");
-        QProcess::startDetached(qwaveBin, {QStringLiteral("--server-only"), s});
-        QUrl u(QStringLiteral("http://127.0.0.1:42123/view"));
+        const QString studioBase = studioBaseUrlFromEnv();
+        if (qEnvironmentVariableIsEmpty("QWAVE_STUDIO_MANAGED")) {
+            QProcess::startDetached(findQwaveBinary(), {QStringLiteral("--server-only"), s});
+        }
+        QUrl u(studioBase + QStringLiteral("/view"));
         if ((homeUrl.host() == "127.0.0.1" || homeUrl.host() == "localhost") && homeUrl.port() == 42123) {
             u = homeUrl;
             u.setPath(QStringLiteral("/view"));
@@ -643,7 +696,7 @@ static QUrl resolveUserNavigationInput(const QString &rawInput, const QUrl &home
         u.setQuery(q);
         return u;
     }
-    if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("data:")) {
+    if (s.startsWith("http://") || s.startsWith("https://") || s.startsWith("data:") || s.startsWith("chrome://")) {
         return QUrl(s);
     }
     if (s.startsWith("localhost") || s.startsWith("127.0.0.1") || s.startsWith("10.")) {
@@ -652,7 +705,7 @@ static QUrl resolveUserNavigationInput(const QString &rawInput, const QUrl &home
     if (!s.contains(' ') && s.contains('.')) {
         return QUrl(QStringLiteral("https://") + s);
     }
-    QUrl searchUrl(QStringLiteral("https://html.duckduckgo.com/html/"));
+    QUrl searchUrl(QStringLiteral("https://www.ecosia.org/search"));
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("q"), s);
     searchUrl.setQuery(q);
@@ -660,35 +713,79 @@ static QUrl resolveUserNavigationInput(const QString &rawInput, const QUrl &home
 }
 
 int main(int argc, char *argv[]) {
-    // Use XCB (XWayland) by default on hybrid Intel Arc + NVIDIA laptops under Hyprland
-    // so QtWayland's wayland-egl never hits Mesa's `dri2_query_image` segfault on resize.
+    // Use XCB by default so QtWayland's wayland-egl never hits Mesa's `dri2_query_image` segfault on resize.
+    // Callers can override with `QT_QPA_PLATFORM=wayland` or `xcb`.
     if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
         qputenv("QT_QPA_PLATFORM", "xcb");
     }
-    qputenv(
-        "QTWEBENGINE_CHROMIUM_FLAGS",
-        "--enable-webgl --ignore-gpu-blocklist --disable-gpu-compositing "
-        "--disable-features=Vulkan,UseOzonePlatform "
-        "--enable-features=WebAuthentication,WebAuthenticationConditionalUI,WebAuthenticationPasskeyUpgrade"
-    );
+
+    const QString gpuMode = QString::fromUtf8(qgetenv("QWAVE_GPU_MODE")).trimmed().toLower().isEmpty()
+        ? QStringLiteral("auto")
+        : QString::fromUtf8(qgetenv("QWAVE_GPU_MODE")).trimmed().toLower();
+    const int cdpPort = qgetenv("QWAVE_CDP_PORT").trimmed().isEmpty()
+        ? 0
+        : qgetenv("QWAVE_CDP_PORT").toInt();
+
+    // Respect externally configured QTWEBENGINE_CHROMIUM_FLAGS (e.g. from container entrypoint);
+    // otherwise assemble clean GPU/4K/WebAuthn flags automatically.
+    if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
+        QStringList flags;
+        flags << QStringLiteral("--enable-webgl")
+              << QStringLiteral("--ignore-gpu-blocklist")
+              << QStringLiteral("--enable-features=WebAuthentication,WebAuthenticationConditionalUI,WebAuthenticationPasskeyUpgrade");
+        if (gpuMode == QStringLiteral("software")) {
+            flags << QStringLiteral("--disable-gpu")
+                  << QStringLiteral("--disable-gpu-compositing")
+                  << QStringLiteral("--enable-unsafe-swiftshader");
+        } else if (gpuMode == QStringLiteral("nvidia") || gpuMode == QStringLiteral("dri") || gpuMode == QStringLiteral("vulkan") || gpuMode == QStringLiteral("gl")) {
+            flags << QStringLiteral("--enable-gpu-rasterization")
+                  << QStringLiteral("--enable-zero-copy")
+                  << QStringLiteral("--enable-accelerated-video-decode");
+            if (gpuMode == QStringLiteral("vulkan")) {
+                flags << QStringLiteral("--enable-features=Vulkan")
+                      << QStringLiteral("--use-gl=angle")
+                      << QStringLiteral("--use-angle=vulkan");
+            }
+        } else {
+            // Safe desktop default matching original hybrid-GPU behavior
+            flags << QStringLiteral("--disable-gpu-compositing")
+                  << QStringLiteral("--disable-features=Vulkan,UseOzonePlatform");
+        }
+        if (qgetenv("QWAVE_NO_SANDBOX") == "1") {
+            flags << QStringLiteral("--no-sandbox")
+                  << QStringLiteral("--disable-dev-shm-usage");
+        }
+        if (cdpPort > 0 && cdpPort <= 65535) {
+            flags << QStringLiteral("--remote-debugging-port=%1").arg(cdpPort);
+        }
+        qputenv("QTWEBENGINE_CHROMIUM_FLAGS", flags.join(QLatin1Char(' ')).toUtf8());
+    }
     QApplication app(argc, argv);
     app.setApplicationName("Qwave");
     app.setApplicationDisplayName("Qwave — Sovereign Browser, Markdown & MEM|8 Studio");
     app.setDesktopFileName("qwave");
 
-    QIcon icon("/home/hue/8b-is/qwave/docs/favicon.svg");
+    const QString iconPath = !qEnvironmentVariableIsEmpty("QWAVE_ICON_PATH")
+        ? QString::fromUtf8(qgetenv("QWAVE_ICON_PATH"))
+        : (QFileInfo::exists(QStringLiteral("/usr/share/qwave/favicon.svg"))
+            ? QStringLiteral("/usr/share/qwave/favicon.svg")
+            : QStringLiteral("/home/hue/8b-is/qwave/docs/favicon.svg"));
+    QIcon icon(iconPath);
     if (!icon.isNull()) {
         app.setWindowIcon(icon);
     }
 
-    QString initialTarget = "http://127.0.0.1:8787/";
+    const QString studioBase = studioBaseUrlFromEnv();
+    QString initialTarget = studioBase + QStringLiteral("/view");
     if (argc > 1) {
         initialTarget = QString::fromUtf8(argv[1]);
     }
     const QUrl homeUrl(initialTarget);
 
     QMainWindow window;
-    window.resize(1320, 920);
+    const int initW = qBound(320, qgetenv("QWAVE_WIDTH").isEmpty() ? 1320 : qgetenv("QWAVE_WIDTH").toInt(), 7680);
+    const int initH = qBound(240, qgetenv("QWAVE_HEIGHT").isEmpty() ? 920 : qgetenv("QWAVE_HEIGHT").toInt(), 4320);
+    window.resize(initW, initH);
     window.setWindowTitle("Qwave — Sovereign Browser & MEM|8 Studio");
     window.setStyleSheet(
         "QMainWindow, QWidget#rootContainer { background: #02080d; }"
@@ -840,14 +937,63 @@ int main(int argc, char *argv[]) {
     // Named Persistent Sovereign Profile (fixes Chromium Incognito/Off-The-Record passkey restrictions!)
     const QByteArray homeEnv = qgetenv("HOME");
     const QString homeDir = homeEnv.isEmpty() ? QStringLiteral("/home/hue") : QString::fromUtf8(homeEnv);
-    const QString profileDir = homeDir + QStringLiteral("/.local/share/qwave/browser_profile");
+    const QString profileDir = !qEnvironmentVariableIsEmpty("QWAVE_PROFILE_DIR")
+        ? QString::fromUtf8(qgetenv("QWAVE_PROFILE_DIR"))
+        : (homeDir + QStringLiteral("/.local/share/qwave/browser_profile"));
+    const QString downloadDir = !qEnvironmentVariableIsEmpty("QWAVE_DOWNLOAD_DIR")
+        ? QString::fromUtf8(qgetenv("QWAVE_DOWNLOAD_DIR"))
+        : (homeDir + QStringLiteral("/Downloads"));
     QDir().mkpath(profileDir);
+    QDir().mkpath(downloadDir);
 
     auto *profile = new QWebEngineProfile(QStringLiteral("QwaveSovereign"), &window);
     profile->setPersistentStoragePath(profileDir);
     profile->setCachePath(profileDir + QStringLiteral("/cache"));
+    profile->setDownloadPath(downloadDir);
     profile->setHttpCacheType(QWebEngineProfile::DiskHttpCache);
     profile->setPersistentCookiesPolicy(QWebEngineProfile::ForcePersistentCookies);
+
+    // Track downloads for AI agent inspection & container auto-download
+    auto downloads = std::make_shared<std::vector<QwaveDownloadEntry>>();
+    auto nextDownloadId = std::make_shared<int>(1);
+    QObject::connect(profile, &QWebEngineProfile::downloadRequested, &window,
+                     [downloads, nextDownloadId, downloadDir](QWebEngineDownloadRequest *req) {
+        if (!req) return;
+        const int dlId = (*nextDownloadId)++;
+        QString fileName = req->downloadFileName();
+        if (fileName.isEmpty()) fileName = QStringLiteral("download_%1.bin").arg(dlId);
+        req->setDownloadDirectory(downloadDir);
+        req->setDownloadFileName(fileName);
+        QwaveDownloadEntry entry;
+        entry.id = dlId;
+        entry.url = req->url().toString();
+        entry.filePath = QDir(downloadDir).filePath(fileName);
+        entry.state = QStringLiteral("in_progress");
+        entry.totalBytes = req->totalBytes();
+        entry.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (downloads->size() >= 100) downloads->erase(downloads->begin());
+        downloads->push_back(entry);
+        QObject::connect(req, &QWebEngineDownloadRequest::receivedBytesChanged, req, [downloads, dlId, req]() {
+            for (auto &d : *downloads) {
+                if (d.id == dlId) {
+                    d.receivedBytes = req->receivedBytes();
+                    d.totalBytes = req->totalBytes();
+                    break;
+                }
+            }
+        });
+        QObject::connect(req, &QWebEngineDownloadRequest::stateChanged, req, [downloads, dlId](QWebEngineDownloadRequest::DownloadState st) {
+            for (auto &d : *downloads) {
+                if (d.id == dlId) {
+                    if (st == QWebEngineDownloadRequest::DownloadCompleted) d.state = QStringLiteral("completed");
+                    else if (st == QWebEngineDownloadRequest::DownloadCancelled) d.state = QStringLiteral("cancelled");
+                    else if (st == QWebEngineDownloadRequest::DownloadInterrupted) d.state = QStringLiteral("interrupted");
+                    break;
+                }
+            }
+        });
+        req->accept();
+    });
 
     // Inject Sovereign Linux Platform Passkey Bridge at DocumentCreation
     QWebEngineScript passkeyScript;
@@ -867,24 +1013,177 @@ int main(int argc, char *argv[]) {
     vaultCaptureScript.setRunsOnSubFrames(true);
     profile->scripts()->insert(vaultCaptureScript);
 
-    auto *view = new QWebEngineView(root);
-    auto *page = new SovereignPage(profile, view, shieldBadge);
-    view->setPage(page);
-    page->setBackgroundColor(QColor(2, 8, 13));
+    // Multi-Tab QTabWidget with dark Constellation Ink chrome
+    auto *tabs = new QTabWidget(root);
+    tabs->setDocumentMode(true);
+    tabs->setTabsClosable(true);
+    tabs->setMovable(true);
+    tabs->setStyleSheet(
+        "QTabWidget::pane { border: none; background: #02080d; }"
+        "QTabBar { background: #040d16; }"
+        "QTabBar::tab {"
+        "  background: #071624; color: #9ecce0; border: 1px solid #123652;"
+        "  border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px;"
+        "  padding: 4px 12px; margin-right: 2px; font-family: 'JetBrains Mono', monospace; font-size: 11px;"
+        "}"
+        "QTabBar::tab:selected { background: #0d273d; color: #e6f9ff; border-color: #00f0ff; }"
+        "QTabBar::tab:hover { background: #10324e; color: #ffffff; }"
+    );
 
-    auto *settings = view->settings();
-    settings->setAttribute(QWebEngineSettings::WebGLEnabled, true);
-    settings->setAttribute(QWebEngineSettings::Accelerated2dCanvasEnabled, true);
-    settings->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, true);
-    settings->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, true);
-    settings->setAttribute(QWebEngineSettings::LocalStorageEnabled, true);
-    settings->setAttribute(QWebEngineSettings::PluginsEnabled, true);
-    settings->setAttribute(QWebEngineSettings::PdfViewerEnabled, true);
+    auto tabRecords = std::make_shared<std::vector<QwaveTabRecord>>();
+    auto nextTabId = std::make_shared<int>(1);
+    const int initZoomPct = qBound(25, qgetenv("QWAVE_ZOOM_PCT").isEmpty() ? 100 : qgetenv("QWAVE_ZOOM_PCT").toInt(), 500);
 
-    auto navigateTo = [view, addressEdit, homeUrl](const QString &input) {
+    auto activeView = [tabs]() -> QWebEngineView * {
+        return qobject_cast<QWebEngineView *>(tabs->currentWidget());
+    };
+    auto activePage = [activeView]() -> QWebEnginePage * {
+        QWebEngineView *v = activeView();
+        return v ? v->page() : nullptr;
+    };
+
+    auto syncAddressBarFn = std::make_shared<std::function<void()>>();
+    auto createTabFn = std::make_shared<std::function<int(const QUrl &, bool)>>();
+    auto closeTabByIdFn = std::make_shared<std::function<bool(int)>>();
+
+    *createTabFn = [tabs, profile, shieldBadge, &window, tabRecords, nextTabId, initZoomPct, syncAddressBarFn, createTabFn](const QUrl &url, bool activate) -> int {
+        const int tid = (*nextTabId)++;
+        auto *tv = new QWebEngineView(tabs);
+        auto *tp = new SovereignPage(profile, tv, shieldBadge);
+        tv->setPage(tp);
+        tp->setBackgroundColor(QColor(2, 8, 13));
+        if (initZoomPct != 100) {
+            tv->setZoomFactor(static_cast<qreal>(initZoomPct) / static_cast<qreal>(100));
+        }
+
+        auto *st = tv->settings();
+        st->setAttribute(QWebEngineSettings::WebGLEnabled, true);
+        st->setAttribute(QWebEngineSettings::Accelerated2dCanvasEnabled, true);
+        st->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, true);
+        st->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, true);
+        st->setAttribute(QWebEngineSettings::LocalStorageEnabled, true);
+        st->setAttribute(QWebEngineSettings::PluginsEnabled, true);
+        st->setAttribute(QWebEngineSettings::PdfViewerEnabled, true);
+        st->setAttribute(QWebEngineSettings::FullScreenSupportEnabled, true);
+        st->setAttribute(QWebEngineSettings::PlaybackRequiresUserGesture, false);
+
+        QwaveTabRecord rec;
+        rec.tabId = tid;
+        rec.view = tv;
+        tabRecords->push_back(rec);
+
+        tp->onConsoleLog = [tabRecords, tid](int level, const QString &msg, int line, const QString &src) {
+            for (auto &r : *tabRecords) {
+                if (r.tabId == tid) {
+                    if (r.consoleLogs.size() >= 200) r.consoleLogs.erase(r.consoleLogs.begin());
+                    QwaveConsoleEntry e;
+                    e.tsMs = QDateTime::currentMSecsSinceEpoch();
+                    e.level = level;
+                    e.message = msg;
+                    e.lineNumber = line;
+                    e.sourceId = src;
+                    r.consoleLogs.push_back(e);
+                    break;
+                }
+            }
+        };
+        tp->onCreateWindow = [createTabFn, tabs](QWebEnginePage::WebWindowType) -> QWebEnginePage * {
+            if (!(*createTabFn)) return nullptr;
+            (*createTabFn)(QUrl(QStringLiteral("about:blank")), true);
+            auto *v = qobject_cast<QWebEngineView *>(tabs->currentWidget());
+            return v ? v->page() : nullptr;
+        };
+
+        const int idx = tabs->addTab(tv, QStringLiteral("Qwave"));
+        QObject::connect(tv, &QWebEngineView::loadStarted, tv, [tabRecords, tid]() {
+            for (auto &r : *tabRecords) {
+                if (r.tabId == tid) { r.loading = true; r.loadProgress = 0; break; }
+            }
+        });
+        QObject::connect(tv, &QWebEngineView::loadProgress, tv, [tabRecords, tid](int p) {
+            for (auto &r : *tabRecords) {
+                if (r.tabId == tid) { r.loadProgress = p; break; }
+            }
+        });
+        QObject::connect(tv, &QWebEngineView::loadFinished, tv, [tabRecords, tid](bool) {
+            for (auto &r : *tabRecords) {
+                if (r.tabId == tid) { r.loading = false; r.loadProgress = 100; break; }
+            }
+        });
+        QObject::connect(tv, &QWebEngineView::titleChanged, tabs, [tabs, tv, &window](const QString &title) {
+            const int i = tabs->indexOf(tv);
+            if (i >= 0) {
+                const QString label = title.trimmed().isEmpty() ? QStringLiteral("Qwave") : title.trimmed().left(28);
+                tabs->setTabText(i, label);
+                tabs->setTabToolTip(i, title);
+            }
+            if (tabs->currentWidget() == tv && !title.isEmpty()) {
+                window.setWindowTitle(title + QStringLiteral(" — Qwave Sovereign 4K Studio"));
+            }
+        });
+        QObject::connect(tv, &QWebEngineView::urlChanged, tabs, [tabs, tv, syncAddressBarFn](const QUrl &) {
+            if (tabs->currentWidget() == tv && *syncAddressBarFn) {
+                (*syncAddressBarFn)();
+            }
+        });
+
+        if (activate) {
+            tabs->setCurrentIndex(idx);
+        }
+        if (url.isValid() && !url.isEmpty()) {
+            tv->setUrl(url);
+        }
+        return tid;
+    };
+
+    *closeTabByIdFn = [tabs, tabRecords, homeUrl, createTabFn](int tid) -> bool {
+        for (size_t i = 0; i < tabRecords->size(); ++i) {
+            if ((*tabRecords)[i].tabId == tid) {
+                QWebEngineView *tv = (*tabRecords)[i].view;
+                tabRecords->erase(tabRecords->begin() + static_cast<long>(i));
+                if (tv) {
+                    const int idx = tabs->indexOf(tv);
+                    if (idx >= 0) tabs->removeTab(idx);
+                    QWebEnginePage *tp = tv->page();
+                    tv->setPage(nullptr);
+                    delete tp;
+                    tv->deleteLater();
+                }
+                if (tabs->count() == 0 && *createTabFn) {
+                    (*createTabFn)(homeUrl, true);
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto *btnNewTab = new QPushButton(QStringLiteral("+"), tabs);
+    btnNewTab->setProperty("class", "navBtn");
+    btnNewTab->setToolTip(QStringLiteral("New Tab (Ctrl+T)"));
+    tabs->setCornerWidget(btnNewTab, Qt::TopRightCorner);
+    QObject::connect(btnNewTab, &QPushButton::clicked, tabs, [createTabFn, homeUrl]() {
+        (*createTabFn)(homeUrl, true);
+    });
+    QObject::connect(tabs, &QTabWidget::tabCloseRequested, tabs, [tabs, tabRecords, closeTabByIdFn](int index) {
+        QWidget *w = tabs->widget(index);
+        for (const auto &r : *tabRecords) {
+            if (r.view == w) {
+                (*closeTabByIdFn)(r.tabId);
+                return;
+            }
+        }
+    });
+
+    // Create initial sovereign tab
+    (*createTabFn)(homeUrl, true);
+
+    auto navigateTo = [activeView, addressEdit, homeUrl](const QString &input) {
         const QUrl target = resolveUserNavigationInput(input, homeUrl);
         addressEdit->setText(target.toString());
-        view->setUrl(target);
+        if (QWebEngineView *v = activeView()) {
+            v->setUrl(target);
+        }
     };
 
     for (const auto &bm : bookmarks) {
@@ -892,7 +1191,7 @@ int main(int argc, char *argv[]) {
         b->setProperty("class", "bmBtn");
         const QString target = QString::fromUtf8(bm.url);
         b->setToolTip(target);
-        QObject::connect(b, &QPushButton::clicked, view, [navigateTo, target]() {
+        QObject::connect(b, &QPushButton::clicked, &window, [navigateTo, target]() {
             navigateTo(target);
         });
         bmLayout->addWidget(b);
@@ -924,22 +1223,22 @@ int main(int argc, char *argv[]) {
     btnTokyoSong->setProperty("class", "bmBtn");
     btnTokyoSong->setToolTip(QStringLiteral("Play/Stop Tokyo Theme Song: Next Stop, Tomorrow! (まもなく浜松町 · 8bit_wraith)"));
     auto *songProc = new QProcess(&window);
-    QObject::connect(songProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), btnTokyoSong, [btnTokyoSong, page](int, QProcess::ExitStatus) {
+    QObject::connect(songProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), btnTokyoSong, [btnTokyoSong, activePage](int, QProcess::ExitStatus) {
         btnTokyoSong->setText(QStringLiteral("🚆 Tokyo Song"));
-        page->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(false);"));
+        if (auto *p = activePage()) p->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(false);"));
     });
-    QObject::connect(btnTokyoSong, &QPushButton::clicked, btnTokyoSong, [btnTokyoSong, songProc, page]() {
+    QObject::connect(btnTokyoSong, &QPushButton::clicked, btnTokyoSong, [btnTokyoSong, songProc, activePage]() {
         if (songProc->state() != QProcess::NotRunning) {
             songProc->terminate();
             if (!songProc->waitForFinished(400)) {
                 songProc->kill();
             }
             btnTokyoSong->setText(QStringLiteral("🚆 Tokyo Song"));
-            page->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(false);"));
+            if (auto *p = activePage()) p->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(false);"));
             return;
         }
         // Also open the lyrics drawer and activate smooth music-reactive smoke in the local Qwave HUD
-        page->runJavaScript(QStringLiteral(
+        if (auto *p = activePage()) p->runJavaScript(QStringLiteral(
             "(function(){ const d=document.getElementById('tokyo-song-drawer'); if(d) d.classList.add('open'); if(window.__qwaveSetMusic) window.__qwaveSetMusic(true); })();"
         ));
         QString mp3Path = QStringLiteral("/home/hue/.local/share/qwave/music/next-stop-tomorrow.mp3");
@@ -951,8 +1250,11 @@ int main(int argc, char *argv[]) {
     });
     bmLayout->addWidget(btnTokyoSong);
 
-    QObject::connect(btnSmartTree, &QPushButton::clicked, btnSmartTree, [navigateTo]() {
-        navigateTo(QStringLiteral("http://127.0.0.1:42123/view?path=/home/hue/8b-is/qwave"));
+    QObject::connect(btnSmartTree, &QPushButton::clicked, btnSmartTree, [navigateTo, studioBase]() {
+        const QString workspacePath = QFileInfo::exists(QStringLiteral("/workspace"))
+            ? QStringLiteral("/workspace")
+            : QStringLiteral("/home/hue/8b-is/qwave");
+        navigateTo(studioBase + QStringLiteral("/view?path=") + workspacePath);
     });
 
     auto *btnHumayianMix = new QPushButton(QStringLiteral("🎹 Humayian Mix"), bmBar);
@@ -1006,9 +1308,7 @@ int main(int argc, char *argv[]) {
     auto activeDomainUser = std::make_shared<QString>();
     auto activeDomainRequiresPhrase = std::make_shared<bool>(false);
 
-    const QString qwaveBin = QFileInfo::exists(QStringLiteral("/home/hue/.local/bin/qwave"))
-        ? QStringLiteral("/home/hue/.local/bin/qwave")
-        : QStringLiteral("/usr/local/bin/qwave");
+    const QString qwaveBin = findQwaveBinary();
 
     auto refreshDomainVaultState = [qwaveBin, btnSignFill, shieldBadge, activeDomainUser, activeDomainRequiresPhrase](const QUrl &u) {
         const QString host = u.host().trimmed();
@@ -1042,7 +1342,7 @@ int main(int argc, char *argv[]) {
         }
     };
 
-    auto sealCredentialNow = [qwaveBin, partnerLabel, vaultBanner, stagedPassword, refreshDomainVaultState, view](
+    auto sealCredentialNow = [qwaveBin, partnerLabel, vaultBanner, stagedPassword, refreshDomainVaultState, activeView](
         const QString &domain, const QString &username, const QString &password, const QString &phrase
     ) {
         QProcess proc;
@@ -1059,7 +1359,7 @@ int main(int argc, char *argv[]) {
         if (doc.isObject() && doc.object().value(QStringLiteral("ok")).toBool()) {
             const QString fp = doc.object().value(QStringLiteral("signer_fingerprint")).toString();
             partnerLabel->setText(QStringLiteral("🔐 Sealed %1 @ %2 with your Personal Signature (%3 + 79B WaveInt)!").arg(username, domain, fp.left(19)));
-            refreshDomainVaultState(view->url());
+            if (auto *v = activeView()) refreshDomainVaultState(v->url());
         } else {
             const QString err = doc.object().value(QStringLiteral("error")).toString(QStringLiteral("vault seal failed"));
             partnerLabel->setText(QStringLiteral("⚠️ Vault error: %1").arg(err));
@@ -1089,8 +1389,11 @@ int main(int argc, char *argv[]) {
         vaultBanner->setVisible(false);
     });
 
-    auto triggerSignAndFill = [&window, view, page, qwaveBin, partnerLabel, activeDomainUser, activeDomainRequiresPhrase]() {
-        const QString host = view->url().host().trimmed();
+    auto triggerSignAndFill = [&window, activeView, activePage, qwaveBin, partnerLabel, activeDomainUser, activeDomainRequiresPhrase]() {
+        QWebEngineView *curView = activeView();
+        QWebEnginePage *curPage = activePage();
+        if (!curView || !curPage) return;
+        const QString host = curView->url().host().trimmed();
         if (host.isEmpty() || host == QStringLiteral("127.0.0.1") || host == QStringLiteral("localhost")) {
             partnerLabel->setText(QStringLiteral("🔐 Navigate to a website login page first to use Sign & Fill."));
             return;
@@ -1145,7 +1448,7 @@ int main(int argc, char *argv[]) {
                 payloadObj.insert(QStringLiteral("p"), pwd);
                 const QString jsonLit = QString::fromUtf8(QJsonDocument(payloadObj).toJson(QJsonDocument::Compact));
                 pwd.fill(QLatin1Char('\0'));
-                page->runJavaScript(QStringLiteral(
+                curPage->runJavaScript(QStringLiteral(
                     "(function(d){"
                     "  const setVal = (el, val) => {"
                     "    if (!el) return;"
@@ -1175,7 +1478,7 @@ int main(int argc, char *argv[]) {
         payloadObj.insert(QStringLiteral("p"), pwd);
         const QString jsonLit = QString::fromUtf8(QJsonDocument(payloadObj).toJson(QJsonDocument::Compact));
         pwd.fill(QLatin1Char('\0'));
-        page->runJavaScript(QStringLiteral(
+        curPage->runJavaScript(QStringLiteral(
             "(function(d){"
             "  const setVal = (el, val) => {"
             "    if (!el) return;"
@@ -1195,10 +1498,11 @@ int main(int argc, char *argv[]) {
 
     QObject::connect(btnSignFill, &QPushButton::clicked, btnSignFill, triggerSignAndFill);
 
-    QObject::connect(btnVaultMgr, &QPushButton::clicked, btnVaultMgr, [&window, view, page, qwaveBin, sealCredentialNow, triggerSignAndFill, partnerLabel]() {
-        const QString host = view->url().host().trimmed().isEmpty()
+    QObject::connect(btnVaultMgr, &QPushButton::clicked, btnVaultMgr, [&window, activeView, qwaveBin, sealCredentialNow, triggerSignAndFill, partnerLabel]() {
+        QWebEngineView *curView = activeView();
+        const QString host = (!curView || curView->url().host().trimmed().isEmpty())
             ? QStringLiteral("github.com")
-            : view->url().host().trimmed();
+            : curView->url().host().trimmed();
         QStringList actions = {
             QStringLiteral("1. ✍️ Sign & Fill Login for %1 (Verify Personal Signature)").arg(host),
             QStringLiteral("2. 🔐 Seal New / Current Login for %1 (Ed25519 + WaveInt)").arg(host),
@@ -1298,7 +1602,7 @@ int main(int argc, char *argv[]) {
         partnerLabel->setText(nickGreets[*nickIndex]);
     });
 
-    auto triggerHumayianMix = [btnHumayianMix, btnTokyoSong, partnerLabel, songProc, page]() {
+    auto triggerHumayianMix = [btnHumayianMix, btnTokyoSong, partnerLabel, songProc, activePage]() {
         if (songProc->state() != QProcess::NotRunning) {
             songProc->terminate();
             if (!songProc->waitForFinished(400)) {
@@ -1337,7 +1641,7 @@ int main(int argc, char *argv[]) {
         ).arg(filter);
 
         songProc->start(QStringLiteral("sh"), {QStringLiteral("-c"), cmd});
-        page->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(true);"));
+        if (auto *p = activePage()) p->runJavaScript(QStringLiteral("if (window.__qwaveSetMusic) window.__qwaveSetMusic(true);"));
         btnHumayianMix->setText(QStringLiteral("🐦‍🔥 Humayian Phoenix"));
         btnTokyoSong->setText(QStringLiteral("⏸️ Stop Music"));
         partnerLabel->setText(QStringLiteral("💬 Aye-Aye: Playing our PhoeniX'd 768kHz Humayian Suite (Catmull-Rom 16x + S+N+T + 432Hz/φ Companion)!"));
@@ -1364,7 +1668,7 @@ int main(int argc, char *argv[]) {
     );
     btnPortalLove->setToolTip(QStringLiteral("Solve Captive Portal with Honest Inputs + Remember Anicca Recipe + Share Bluetooth/Hotspot & ESP32 Constellation Mesh Love"));
 
-    auto triggerPortalAndLove = [page, partnerLabel]() {
+    auto triggerPortalAndLove = [activePage, partnerLabel]() {
         partnerLabel->setText(QStringLiteral("💬 Aye-Aye: Unlocking captive portal with honest traveler inputs + syncing Anicca recipe & ESP32 Constellation / Bluetooth love!"));
         const QString jsFillPortal = QStringLiteral(
             "(function(){"
@@ -1391,7 +1695,7 @@ int main(int argc, char *argv[]) {
             "  return filled;"
             "})();"
         );
-        page->runJavaScript(jsFillPortal);
+        if (auto *p = activePage()) p->runJavaScript(jsFillPortal);
         QProcess::startDetached(
             QStringLiteral("sh"),
             {QStringLiteral("-c"), QStringLiteral("/home/hue/.local/bin/qwave --nomad-connect >/dev/null 2>&1; /home/hue/.local/bin/qwave --bluetooth-love >/dev/null 2>&1")}
@@ -1412,12 +1716,15 @@ int main(int argc, char *argv[]) {
     rootLayout->addWidget(navBar);
     rootLayout->addWidget(bmBar);
     rootLayout->addWidget(vaultBanner);
-    rootLayout->addWidget(view, 1);
+    rootLayout->addWidget(tabs, 1);
 
-    auto handlePartnerOrNav = [navigateTo, addressEdit, partnerLabel, triggerHumayianMix, triggerSignAndFill, triggerPortalAndLove, btnTokyoSong, songProc, homeUrl, view, page](const QString &rawInput, bool fromVoice) {
+    auto handlePartnerOrNav = [navigateTo, addressEdit, partnerLabel, triggerHumayianMix, triggerSignAndFill, triggerPortalAndLove, btnTokyoSong, songProc, homeUrl, activeView, activePage](const QString &rawInput, bool fromVoice) {
         const QString trimmed = rawInput.trimmed();
         if (trimmed.isEmpty()) return;
         const QString low = trimmed.toLower();
+        QWebEngineView *view = activeView();
+        QWebEnginePage *page = activePage();
+        if (!view || !page) return;
 
         // 0. Personal-Signature Vault Sign & Fill or Captive Portal + Mesh Love by voice or command
         if (low.contains(QStringLiteral("captive portal"))
@@ -1663,7 +1970,7 @@ int main(int argc, char *argv[]) {
     }
 
     auto *voiceTimer = new QTimer(&window);
-    QObject::connect(voiceTimer, &QTimer::timeout, &window, [inboxPath, voiceBrowseEnabled, lastInboxSize, lastSeenTs, handlePartnerOrNav, page]() {
+    QObject::connect(voiceTimer, &QTimer::timeout, &window, [inboxPath, voiceBrowseEnabled, lastInboxSize, lastSeenTs, handlePartnerOrNav, activePage]() {
         if (!(*voiceBrowseEnabled)) return;
         QFileInfo fi(inboxPath);
         if (!fi.exists()) return;
@@ -1691,7 +1998,7 @@ int main(int argc, char *argv[]) {
             const int f0Hz = obj.value(QStringLiteral("f0_hz")).toInt(165);
             const int f0Pct = qBound(0, ((f0Hz - 90) * 100) / 180, 100);
             if (!text.isEmpty()) {
-                page->runJavaScript(QStringLiteral("if (window.__qwavePulseVoice) window.__qwavePulseVoice(95/100, %1/100);").arg(f0Pct));
+                if (auto *p = activePage()) p->runJavaScript(QStringLiteral("if (window.__qwavePulseVoice) window.__qwavePulseVoice(95/100, %1/100);").arg(f0Pct));
             }
             if (speaker == QStringLiteral("hue") && !text.isEmpty()) {
                 handlePartnerOrNav(text, true);
@@ -1713,7 +2020,7 @@ int main(int argc, char *argv[]) {
 
     auto *captureTimer = new QTimer(&window);
     QObject::connect(captureTimer, &QTimer::timeout, &window, [
-        &window, page, view, addressEdit, vaultBanner, vaultBannerLabel,
+        &window, activePage, activeView, addressEdit, vaultBanner, vaultBannerLabel,
         stagedDomain, stagedUsername, stagedPassword, navCmdPath, lastNavCmdMtime
     ]() {
         // 1. Check single-instance navigation command from `qwave <url>` or `Super+B` / `Super+D`
@@ -1729,7 +2036,7 @@ int main(int argc, char *argv[]) {
                         const QString targetUrl = QString::fromUtf8(lines[1].trimmed());
                         if (!targetUrl.isEmpty()) {
                             addressEdit->setText(targetUrl);
-                            view->setUrl(QUrl(targetUrl));
+                            if (auto *v = activeView()) v->setUrl(QUrl(targetUrl));
                             window.raise();
                             window.activateWindow();
                         }
@@ -1739,7 +2046,9 @@ int main(int argc, char *argv[]) {
         }
 
         // 2. Poll and immediately purge any staged form submission from sessionStorage
-        page->runJavaScript(
+        QWebEnginePage *p = activePage();
+        if (!p) return;
+        p->runJavaScript(
             QStringLiteral(
                 "(function(){"
                 "  try {"
@@ -1775,22 +2084,10 @@ int main(int argc, char *argv[]) {
     });
     captureTimer->start(450);
 
-    // Wire Navigation Signals
-    QObject::connect(btnBack, &QPushButton::clicked, view, &QWebEngineView::back);
-    QObject::connect(btnFwd, &QPushButton::clicked, view, &QWebEngineView::forward);
-    QObject::connect(btnReload, &QPushButton::clicked, view, &QWebEngineView::reload);
-    QObject::connect(btnHome, &QPushButton::clicked, view, [view, addressEdit, homeUrl]() {
-        addressEdit->setText(homeUrl.toString());
-        view->setUrl(homeUrl);
-    });
-    QObject::connect(addressEdit, &QLineEdit::returnPressed, view, [handlePartnerOrNav, addressEdit]() {
-        handlePartnerOrNav(addressEdit->text(), false);
-    });
-    QObject::connect(btnGo, &QPushButton::clicked, view, [handlePartnerOrNav, addressEdit]() {
-        handlePartnerOrNav(addressEdit->text(), false);
-    });
-
-    QObject::connect(view, &QWebEngineView::urlChanged, addressEdit, [addressEdit, shieldBadge, refreshDomainVaultState](const QUrl &u) {
+    *syncAddressBarFn = [activeView, addressEdit, shieldBadge, refreshDomainVaultState]() {
+        QWebEngineView *v = activeView();
+        if (!v) return;
+        const QUrl u = v->url();
         addressEdit->setText(u.toString());
         if (u.host() == "127.0.0.1" || u.host() == "localhost") {
             shieldBadge->setText(QStringLiteral("🛡️ LOOPBACK"));
@@ -1800,51 +2097,81 @@ int main(int argc, char *argv[]) {
             shieldBadge->setText(QStringLiteral("🌊 QWAVE"));
         }
         refreshDomainVaultState(u);
-    });
-
-    QObject::connect(view, &QWebEngineView::titleChanged, &window, [&window](const QString &title) {
-        if (!title.isEmpty()) {
-            window.setWindowTitle(title + QStringLiteral(" — Qwave: A Conversation in Browsing"));
+    };
+    QObject::connect(tabs, &QTabWidget::currentChanged, &window, [syncAddressBarFn, activeView, &window](int) {
+        if (*syncAddressBarFn) (*syncAddressBarFn)();
+        if (QWebEngineView *v = activeView(); v && !v->title().isEmpty()) {
+            window.setWindowTitle(v->title() + QStringLiteral(" — Qwave Sovereign 4K Studio"));
         }
     });
 
-    // Keyboard Shortcuts: Ctrl+L (focus URL bar), Ctrl+Shift+U (Sign & Fill), Ctrl+Shift+V (Vault), Alt+Left/Right, Ctrl+R/F5, Alt+Home, Zoom, F11
+    // Wire Navigation Signals (all operate on the active tab!)
+    QObject::connect(btnBack, &QPushButton::clicked, &window, [activeView]() { if (auto *v = activeView()) v->back(); });
+    QObject::connect(btnFwd, &QPushButton::clicked, &window, [activeView]() { if (auto *v = activeView()) v->forward(); });
+    QObject::connect(btnReload, &QPushButton::clicked, &window, [activeView]() { if (auto *v = activeView()) v->reload(); });
+    QObject::connect(btnHome, &QPushButton::clicked, &window, [activeView, addressEdit, homeUrl]() {
+        addressEdit->setText(homeUrl.toString());
+        if (auto *v = activeView()) v->setUrl(homeUrl);
+    });
+    QObject::connect(addressEdit, &QLineEdit::returnPressed, &window, [handlePartnerOrNav, addressEdit]() {
+        handlePartnerOrNav(addressEdit->text(), false);
+    });
+    QObject::connect(btnGo, &QPushButton::clicked, &window, [handlePartnerOrNav, addressEdit]() {
+        handlePartnerOrNav(addressEdit->text(), false);
+    });
+
+    // Keyboard Shortcuts: Ctrl+L, Ctrl+T, Ctrl+W, Ctrl+Tab, Ctrl+Shift+U/V, Alt+Left/Right, Ctrl+R/F5, Alt+Home, Zoom, F11
     auto *focusUrl = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_L), &window);
     QObject::connect(focusUrl, &QShortcut::activated, addressEdit, [addressEdit]() {
         addressEdit->setFocus();
         addressEdit->selectAll();
+    });
+    auto *scNewTab = new QShortcut(QKeySequence::AddTab, &window);
+    QObject::connect(scNewTab, &QShortcut::activated, &window, [createTabFn, homeUrl]() {
+        (*createTabFn)(homeUrl, true);
+    });
+    auto *scCloseTab = new QShortcut(QKeySequence::Close, &window);
+    QObject::connect(scCloseTab, &QShortcut::activated, &window, [tabs, tabRecords, closeTabByIdFn]() {
+        QWidget *w = tabs->currentWidget();
+        for (const auto &r : *tabRecords) {
+            if (r.view == w) { (*closeTabByIdFn)(r.tabId); return; }
+        }
+    });
+    auto *scNextTab = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), &window);
+    QObject::connect(scNextTab, &QShortcut::activated, tabs, [tabs]() {
+        if (tabs->count() > 1) tabs->setCurrentIndex((tabs->currentIndex() + 1) % tabs->count());
     });
     auto *scSignFill = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_U), &window);
     QObject::connect(scSignFill, &QShortcut::activated, btnSignFill, &QPushButton::click);
     auto *scVaultMgr = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_V), &window);
     QObject::connect(scVaultMgr, &QShortcut::activated, btnVaultMgr, &QPushButton::click);
     auto *scBack = new QShortcut(QKeySequence::Back, &window);
-    QObject::connect(scBack, &QShortcut::activated, view, &QWebEngineView::back);
+    QObject::connect(scBack, &QShortcut::activated, &window, [activeView]() { if (auto *v = activeView()) v->back(); });
     auto *scFwd = new QShortcut(QKeySequence::Forward, &window);
-    QObject::connect(scFwd, &QShortcut::activated, view, &QWebEngineView::forward);
+    QObject::connect(scFwd, &QShortcut::activated, &window, [activeView]() { if (auto *v = activeView()) v->forward(); });
     auto *scReload = new QShortcut(QKeySequence::Refresh, &window);
-    QObject::connect(scReload, &QShortcut::activated, view, &QWebEngineView::reload);
+    QObject::connect(scReload, &QShortcut::activated, &window, [activeView]() { if (auto *v = activeView()) v->reload(); });
     auto *scHome = new QShortcut(QKeySequence(Qt::ALT | Qt::Key_Home), &window);
-    QObject::connect(scHome, &QShortcut::activated, view, [view, addressEdit, homeUrl]() {
+    QObject::connect(scHome, &QShortcut::activated, &window, [activeView, addressEdit, homeUrl]() {
         addressEdit->setText(homeUrl.toString());
-        view->setUrl(homeUrl);
+        if (auto *v = activeView()) v->setUrl(homeUrl);
     });
 
-    auto zoomPct = std::make_shared<int>(100);
+    auto zoomPct = std::make_shared<int>(initZoomPct);
     auto *zoomIn = new QShortcut(QKeySequence::ZoomIn, &window);
-    QObject::connect(zoomIn, &QShortcut::activated, view, [view, zoomPct]() {
-        *zoomPct = qMin(300, *zoomPct + 10);
-        view->setZoomFactor(static_cast<qreal>(*zoomPct) / static_cast<qreal>(100));
+    QObject::connect(zoomIn, &QShortcut::activated, &window, [activeView, zoomPct]() {
+        *zoomPct = qMin(500, *zoomPct + 10);
+        if (auto *v = activeView()) v->setZoomFactor(static_cast<qreal>(*zoomPct) / static_cast<qreal>(100));
     });
     auto *zoomOut = new QShortcut(QKeySequence::ZoomOut, &window);
-    QObject::connect(zoomOut, &QShortcut::activated, view, [view, zoomPct]() {
-        *zoomPct = qMax(50, *zoomPct - 10);
-        view->setZoomFactor(static_cast<qreal>(*zoomPct) / static_cast<qreal>(100));
+    QObject::connect(zoomOut, &QShortcut::activated, &window, [activeView, zoomPct]() {
+        *zoomPct = qMax(25, *zoomPct - 10);
+        if (auto *v = activeView()) v->setZoomFactor(static_cast<qreal>(*zoomPct) / static_cast<qreal>(100));
     });
     auto *zoomReset = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), &window);
-    QObject::connect(zoomReset, &QShortcut::activated, view, [view, zoomPct]() {
+    QObject::connect(zoomReset, &QShortcut::activated, &window, [activeView, zoomPct]() {
         *zoomPct = 100;
-        view->setZoomFactor(static_cast<qreal>(1));
+        if (auto *v = activeView()) v->setZoomFactor(static_cast<qreal>(1));
     });
     auto *fullScreen = new QShortcut(QKeySequence(Qt::Key_F11), &window);
     QObject::connect(fullScreen, &QShortcut::activated, &window, [&window]() {
@@ -1852,12 +2179,59 @@ int main(int argc, char *argv[]) {
         else window.showFullScreen();
     });
 
-    view->setUrl(homeUrl);
+    // Optional clean kiosk / distraction-free 4K chrome toggle via env
+    if (qgetenv("QWAVE_CHROME_VISIBLE") == "0") {
+        navBar->setVisible(false);
+        bmBar->setVisible(false);
+        tabs->tabBar()->setVisible(false);
+    }
+
+    // Start Embedded Native AI Agent Control Server (`QWAVE_CONTROL_BIND`, default 127.0.0.1:42124)
+    QwaveAgentCallbacks agentCb;
+    agentCb.window = &window;
+    agentCb.tabs = tabs;
+    agentCb.navBar = navBar;
+    agentCb.bmBar = bmBar;
+    agentCb.studioBaseUrl = studioBase;
+    agentCb.gpuMode = gpuMode;
+    agentCb.cdpPort = cdpPort;
+    agentCb.tabRecords = tabRecords.get();
+    agentCb.downloads = downloads.get();
+    agentCb.createTab = *createTabFn;
+    agentCb.closeTabById = *closeTabByIdFn;
+    agentCb.resolveInput = [homeUrl](const QString &raw) { return resolveUserNavigationInput(raw, homeUrl); };
+    agentCb.syncAddressBar = *syncAddressBarFn;
+
+    auto *agentServer = new QwaveAgentServer(std::move(agentCb), &window);
+    const QString controlBind = qEnvironmentVariableIsEmpty("QWAVE_CONTROL_BIND")
+        ? QStringLiteral("127.0.0.1:42124")
+        : QString::fromUtf8(qgetenv("QWAVE_CONTROL_BIND")).trimmed();
+    if (controlBind != QStringLiteral("off") && controlBind != QStringLiteral("disabled")) {
+        if (agentServer->start(controlBind)) {
+            qInfo("qwave-qt: AI Agent Control API listening on %s (port %u)",
+                  qUtf8Printable(controlBind),
+                  static_cast<unsigned>(agentServer->listeningPort()));
+        } else {
+            qWarning("qwave-qt: failed to bind AI Agent Control API on %s", qUtf8Printable(controlBind));
+        }
+    }
+
     window.setCentralWidget(root);
-    window.show();
+    if (qgetenv("QWAVE_FULLSCREEN") == "1") {
+        window.showFullScreen();
+    } else {
+        window.show();
+    }
 
     const int rc = app.exec();
-    view->setPage(nullptr);
-    delete page;
+    // Cleanly tear down all QWebEnginePages before QWebEngineProfile destruction
+    for (auto &r : *tabRecords) {
+        if (r.view) {
+            QWebEnginePage *tp = r.view->page();
+            r.view->setPage(nullptr);
+            delete tp;
+        }
+    }
+    tabRecords->clear();
     return rc;
 }

@@ -1,0 +1,15 @@
+# Overlay for NVIDIA GPUs (RTX 4090 / A6000 / Jetson / Grace) via NVIDIA Container Toolkit / CDI
+# Usage: docker compose -f container/docker-compose.yml -f container/docker-compose.nvidia.yml up -d
+services:
+  qwave:
+    environment:
+      QWAVE_GPU_MODE: ${QWAVE_GPU_MODE:-nvidia}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: all
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, graphics, video, display, utility]

@@ -1,0 +1,40 @@
+services:
+  qwave:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+      target: ${QWAVE_BUILD_TARGET:-studio}
+    image: qwave:${QWAVE_BUILD_TARGET:-studio}
+    container_name: qwave-sovereign
+    restart: unless-stopped
+    shm_size: 2gb
+    ports:
+      - "${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_STUDIO_PORT:-42123}:42123"   # Qwave Studio + Streamable HTTP MCP (/mcp) + Document API
+      - "${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_CONTROL_PORT:-42124}:42124" # Native Qt6 AI Agent Control REST API
+      - "${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_CDP_HOST_PORT:-9222}:9222"  # Chrome DevTools Protocol (CDP)
+      - "${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_NOVNC_PORT:-6080}:6080"     # noVNC Live 4K Viewer
+      - "${QWAVE_HOST_BIND:-127.0.0.1}:${QWAVE_VNC_PORT:-5900}:5900"       # Raw VNC
+    environment:
+      QWAVE_DISPLAY_MODE: ${QWAVE_DISPLAY_MODE:-virtual}
+      QWAVE_GPU_MODE: ${QWAVE_GPU_MODE:-auto}
+      QWAVE_WIDTH: ${QWAVE_WIDTH:-3840}
+      QWAVE_HEIGHT: ${QWAVE_HEIGHT:-2160}
+      QWAVE_ZOOM_PCT: ${QWAVE_ZOOM_PCT:-100}
+      QWAVE_VNC: ${QWAVE_VNC:-1}
+      QWAVE_VNC_PASSWORD: ${QWAVE_VNC_PASSWORD:-}
+      QWAVE_API_TOKEN: ${QWAVE_API_TOKEN:-}
+      QWAVE_CONTROL_TOKEN: ${QWAVE_CONTROL_TOKEN:-}
+      QWAVE_START_URL: ${QWAVE_START_URL:-}
+      QWAVE_INITIAL_DOC: ${QWAVE_INITIAL_DOC:-/usr/share/qwave/README.md}
+    volumes:
+      - ${QWAVE_WORKSPACE:-..}:/workspace
+      - qwave-profile:/data/profile
+      - qwave-mem8:/data/mem8
+      - qwave-downloads:/data/downloads
+      - qwave-cache:/data/cache
+
+volumes:
+  qwave-profile:
+  qwave-mem8:
+  qwave-downloads:
+  qwave-cache:

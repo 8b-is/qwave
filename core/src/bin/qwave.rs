@@ -17,7 +17,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -39,6 +39,11 @@ use qwave_core::mesh::{
     BluetoothMeshFrame, CONSTELLATION_FLOCK_MACS, CaptivePortalAction, HonestPortalIdentity,
     MemnetCapsule64, PortalMemoryBook, fnv32_1a, parse_captive_portal_response_with_identity,
     rank_free_wifi_candidates_with_memory,
+};
+use qwave_core::office::{
+    DocumentKind, classify_extension, format_csv_to_markdown, format_image_to_markdown,
+    format_office_to_markdown, is_csv_extension, is_ebook_extension, is_image_extension,
+    is_office_extension, parse_byte_range, sniff_image_dimensions,
 };
 use qwave_core::phoenix_sound::{PhoenixSoundPreset, phoenix_transform_audio_file};
 use qwave_core::quanttern::{VadPq, default_threshold_pq, pack_vad_pq_byte};
@@ -537,17 +542,38 @@ fn main() -> ExitCode {
     let auto_read = args
         .iter()
         .any(|a| a == "--read" || a == "--listen-doc" || a == "--read-aloud");
+    let default_target = env::var("QWAVE_DEFAULT_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            for cand in [
+                "/usr/share/qwave/README.md",
+                "/home/hue/8b-is/qwave/README.md",
+                "/workspace",
+            ] {
+                if Path::new(cand).exists() {
+                    return Some(cand.to_string());
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| "/home/hue/8b-is/qwave/README.md".to_string());
     let raw_target = args
         .iter()
         .find(|a| !a.starts_with("--"))
         .map(String::as_str)
-        .unwrap_or("/home/hue/8b-is/qwave/README.md");
+        .unwrap_or(default_target.as_str());
 
     let (initial_path, initial_anchor) = resolve_input_target(raw_target);
 
     // Always prefer deterministic port 42123 so bookmarks, refreshes, and open browser tabs
     // at `http://127.0.0.1:42123/view?path=...` never hit ERR_CONNECTION_REFUSED!
-    let listener = match TcpListener::bind("127.0.0.1:42123") {
+    // In Linux containers, `QWAVE_BIND=0.0.0.0:42123` allows host & AI agents to connect cleanly.
+    let bind_addr = env::var("QWAVE_BIND")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "127.0.0.1:42123".to_string());
+    let listener = match TcpListener::bind(&bind_addr) {
         Ok(l) => l,
         Err(_) => {
             // If port 42123 is already served by an active qwave daemon, just point the window at it!
@@ -567,7 +593,7 @@ fn main() -> ExitCode {
             match TcpListener::bind("127.0.0.1:0") {
                 Ok(l) => l,
                 Err(e) => {
-                    eprintln!("qwave: failed to bind loopback listener: {e}");
+                    eprintln!("qwave: failed to bind listener on {bind_addr}: {e}");
                     return ExitCode::from(1);
                 }
             }
@@ -805,6 +831,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result
     let mut content_length = 0usize;
     let mut has_browser_origin_or_fetch = false;
     let mut vault_cap_header = String::new();
+    let mut range_header: Option<String> = None;
+    let mut auth_header = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -814,6 +842,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result
             let key = k.trim();
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                auth_header = v.trim().to_string();
             } else if key.eq_ignore_ascii_case("origin")
                 || key.eq_ignore_ascii_case("referer")
                 || key.eq_ignore_ascii_case("sec-fetch-site")
@@ -1245,7 +1277,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result
                 b"Tokyo theme not found",
             )
         }
-        ("GET", "/asset") => {
+        ("GET", "/asset") | ("HEAD", "/asset") => {
             let Some(asset_path) = get_query_param(query, "path") else {
                 return send_response(
                     &mut stream,
@@ -1255,11 +1287,166 @@ fn handle_client(mut stream: TcpStream, state: Arc<AppState>) -> std::io::Result
                 );
             };
             let p = PathBuf::from(&asset_path);
-            let Ok(bytes) = fs::read(&p) else {
-                return send_response(&mut stream, "404 Not Found", "text/plain", b"not found");
+            serve_file_ranged(&mut stream, &p, range_header.as_deref(), method == "HEAD")
+        }
+        ("GET", "/api/health") => {
+            let json = build_studio_health_json();
+            send_response(&mut stream, "200 OK", "application/json", json.as_bytes())
+        }
+        ("GET", "/api/office/pdf") | ("HEAD", "/api/office/pdf") => {
+            let Some(doc_path) = get_query_param(query, "path") else {
+                return send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"missing path\"}",
+                );
             };
-            let mime = guess_mime(&p);
-            send_response(&mut stream, "200 OK", mime, &bytes)
+            let p = PathBuf::from(&doc_path);
+            match convert_office_to_cached_pdf(&p) {
+                Ok(pdf_path) => serve_file_ranged(
+                    &mut stream,
+                    &pdf_path,
+                    range_header.as_deref(),
+                    method == "HEAD",
+                ),
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        markdown_source_literal(&e)
+                    );
+                    send_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        msg.as_bytes(),
+                    )
+                }
+            }
+        }
+        ("GET", "/api/tex/pdf") | ("HEAD", "/api/tex/pdf") => {
+            let Some(tex_path) = get_query_param(query, "path") else {
+                return send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"missing path\"}",
+                );
+            };
+            let p = PathBuf::from(&tex_path);
+            match compile_tex_to_cached_pdf(&p) {
+                Ok(pdf_path) => serve_file_ranged(
+                    &mut stream,
+                    &pdf_path,
+                    range_header.as_deref(),
+                    method == "HEAD",
+                ),
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        markdown_source_literal(&e)
+                    );
+                    send_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        msg.as_bytes(),
+                    )
+                }
+            }
+        }
+        ("GET", "/api/media/stream") | ("HEAD", "/api/media/stream") => {
+            let Some(media_path) = get_query_param(query, "path") else {
+                return send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"missing path\"}",
+                );
+            };
+            let p = PathBuf::from(&media_path);
+            match transcode_media_to_cached_webm(&p) {
+                Ok(webm_path) => serve_file_ranged(
+                    &mut stream,
+                    &webm_path,
+                    range_header.as_deref(),
+                    method == "HEAD",
+                ),
+                Err(e) => {
+                    let msg = format!(
+                        "{{\"ok\":false,\"error\":{}}}",
+                        markdown_source_literal(&e)
+                    );
+                    send_response(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        "application/json",
+                        msg.as_bytes(),
+                    )
+                }
+            }
+        }
+        ("GET", "/api/doc/extract") => {
+            if !authorize_agent_http(&auth_header) {
+                return send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"invalid or missing Bearer token\"}",
+                );
+            }
+            let Some(doc_path) = get_query_param(query, "path") else {
+                return send_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"missing path\"}",
+                );
+            };
+            let json = extract_document_json(&PathBuf::from(&doc_path));
+            send_response(&mut stream, "200 OK", "application/json", json.as_bytes())
+        }
+        ("POST", "/api/doc/convert") => {
+            if !authorize_agent_http(&auth_header) {
+                return send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"invalid or missing Bearer token\"}",
+                );
+            }
+            let req_str = String::from_utf8_lossy(&body);
+            let json = convert_document_from_json(&req_str);
+            send_response(&mut stream, "200 OK", "application/json", json.as_bytes())
+        }
+        ("POST", "/mcp") => {
+            if !authorize_agent_http(&auth_header) {
+                return send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32001,\"message\":\"Unauthorized\"}}",
+                );
+            }
+            let req_str = String::from_utf8_lossy(&body);
+            match handle_mcp_request(req_str.trim()) {
+                Some(resp) => {
+                    send_response(&mut stream, "200 OK", "application/json", resp.as_bytes())
+                }
+                None => send_response(&mut stream, "202 Accepted", "application/json", b""),
+            }
+        }
+        ("OPTIONS", "/mcp") => send_response(&mut stream, "204 No Content", "text/plain", b""),
+        (_, r) if r.starts_with("/api/agent/") => {
+            if !authorize_agent_http(&auth_header) {
+                return send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false,\"error\":\"invalid or missing Bearer token\"}",
+                );
+            }
+            proxy_agent_http_to_stream(&mut stream, method, raw_target, &body)
         }
         ("POST", "/api/ghostwriter") => {
             let req_str = String::from_utf8_lossy(&body);
@@ -4341,11 +4528,69 @@ fn load_and_compile(path: &Path) -> (String, String, CompiledMarkdown) {
         return (title, markdown_input, compiled);
     }
 
+    if is_image_extension(&ext) {
+        let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let mut hdr = vec![0u8; 65536];
+        let dims = fs::File::open(path)
+            .ok()
+            .and_then(|mut f| f.read(&mut hdr).ok())
+            .and_then(|n| sniff_image_dimensions(&hdr[..n]));
+        let asset_url = format!("/asset?path={}", url_encode(&path.to_string_lossy()));
+        let markdown_input =
+            format_image_to_markdown(filename, &asset_url, &ext, dims, size_bytes);
+        let compiled = compile_full(
+            &markdown_input,
+            MarkdownTrust::CompilerOutputOnly,
+            base_dir.as_deref(),
+        );
+        return (filename.to_string(), markdown_input, compiled);
+    }
+
+    if is_csv_extension(&ext) {
+        let raw_csv = fs::read_to_string(path)
+            .unwrap_or_else(|e| format!("Could not read `{}`: {e}", path.display()));
+        let markdown_input = format_csv_to_markdown(filename, &raw_csv, ext == "tsv");
+        let compiled = compile_full(
+            &markdown_input,
+            MarkdownTrust::CompilerOutputOnly,
+            base_dir.as_deref(),
+        );
+        return (filename.to_string(), raw_csv, compiled);
+    }
+
+    if is_office_extension(&ext) || is_ebook_extension(&ext) {
+        let kind = classify_extension(&ext);
+        let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let (pdf_url, page_count, extracted_md, note) = prepare_office_view(path, kind);
+        let markdown_input = format_office_to_markdown(
+            filename,
+            kind,
+            pdf_url.as_deref(),
+            &extracted_md,
+            page_count,
+            size_bytes,
+            &note,
+        );
+        let compiled = compile_full(
+            &markdown_input,
+            MarkdownTrust::CompilerOutputOnly,
+            base_dir.as_deref(),
+        );
+        return (filename.to_string(), markdown_input, compiled);
+    }
+
     let raw = fs::read_to_string(path)
         .unwrap_or_else(|e| format!("# Could not open `{}`\n\nError: `{e}`", path.display()));
 
     if is_tex_extension(&ext) {
-        let markdown_input = compile_tex_to_markdown_with_mem8(&raw, &mem8_anchors);
+        let mut markdown_input = compile_tex_to_markdown_with_mem8(&raw, &mem8_anchors);
+        if has_tex_pdf_compiler() && matches!(ext.as_str(), "tex" | "ltx" | "latex") {
+            let pdf_url = format!("/api/tex/pdf?path={}", url_encode(&path.to_string_lossy()));
+            let dock = format!(
+                "```qwave-pdf\nsrc={pdf_url}\npages=1\ntitle={filename} (LaTeX PDF)\ndefault_mode=reader\n```\n\n"
+            );
+            markdown_input = format!("{dock}{markdown_input}");
+        }
         let compiled = compile_full(
             &markdown_input,
             MarkdownTrust::CompilerOutputOnly,
@@ -7225,10 +7470,27 @@ fn guess_mime(path: &Path) -> &'static str {
         "pdf" => "application/pdf",
         "tex" | "ltx" | "latex" | "bib" | "sty" | "cls" => "text/x-tex; charset=utf-8",
         "md" | "markdown" => "text/markdown; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "tsv" => "text/tab-separated-values; charset=utf-8",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "rtf" => "application/rtf",
+        "epub" => "application/epub+zip",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "tif" | "tiff" => "image/tiff",
         "svg" => "image/svg+xml",
         "woff2" => "font/woff2",
         "mp3" => "audio/mpeg",
@@ -7241,6 +7503,8 @@ fn guess_mime(path: &Path) -> &'static str {
         "mkv" => "video/x-matroska",
         "mov" => "video/quicktime",
         "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "ts" => "video/mp2t",
         "css" => "text/css; charset=utf-8",
         "js" => "application/javascript; charset=utf-8",
         _ => "application/octet-stream",
@@ -8871,7 +9135,21 @@ fn handle_mcp_request(req: &str) -> Option<String> {
              {{\"name\":\"show_markdown\",\"description\":\"📖 Open any Markdown (.md), LaTeX/TeX (.tex/.ltx/.bib), or PDF (.pdf) document (or live Markdown/TeX snippet) inside the native Qwave Sovereign Studio window with KaTeX, Mermaid, Embedded PDF Split-View, 3D MEM|8 Wave canvas, Ghostwriter bridge, and built-in Read-Aloud paper narrator (pass speak='auto' to start reading aloud).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Path or file:// URI to the .md, .tex, or .pdf document\"}},\"markdown\":{{\"type\":\"string\",\"description\":\"Optional raw Markdown or LaTeX content to render and display\"}},\"style\":{{\"type\":\"string\",\"description\":\"Optional Qwave theme preset (dra-starlight, cyberpunk-neon, phoenix-lattice, emerald-matrix, parchment-zen, ocean)\"}},\"speak\":{{\"type\":\"string\",\"description\":\"Optional narration to speak out loud as the document opens, or 'auto' to start continuous Read-Aloud paper narration\"}}}}}}}},\
              {{\"name\":\"surf\",\"description\":\"🏄 Surf with the user in Qwave! Opens a URL or Markdown path in the native Qwave browser window (or converts web content into Sovereign Markdown) with optional voice commentary.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"url\":{{\"type\":\"string\",\"description\":\"URL or file:// path to surf to\"}},\"mode\":{{\"type\":\"string\",\"description\":\"'window' (native Qwave window) or 'markdown' (convert to Sovereign Markdown)\",\"default\":\"window\"}},\"speak\":{{\"type\":\"string\",\"description\":\"Optional spoken narration while surfing\"}}}},\"required\":[\"url\"]}}}},\
              {{\"name\":\"ping_pong\",\"description\":\"🏓 Sovereign Acoustic Ping-Pong Transceiver & Self-Healer: self-heals PipeWire speaker/mic & ear-daemon, emits a 432/528/864 Hz Harmonic Triad Ping out of the speaker while recording 48 kHz stereo on Left/Right mics, and reports L/R SNR, Time-of-Flight, TDOA azimuth, RT60, and optional neural TTS->STT loopback.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"voice\":{{\"type\":\"boolean\",\"description\":\"Also run spoken TTS -> Air -> Mic -> STT roundtrip test (default: false)\",\"default\":false}}}}}}}},\
-             {{\"name\":\"agy_omni_k9\",\"description\":\"🐕🔥 AGY-Omni × Babilon-Ultra-K9 Sovereign Telemetry Bridge (NODE_BLUE & NODE_BELLA): polls live `:8095/api/telemetry` (or synthesizes deterministic zero-float edge bursts), encodes 5-trit Tryte5 balanced ternary state + SLEB128 LoRa frames + PackLinkRadar decimeter separation + 79-byte MEM|8 WaveInt frames.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}}\
+             {{\"name\":\"agy_omni_k9\",\"description\":\"🐕🔥 AGY-Omni × Babilon-Ultra-K9 Sovereign Telemetry Bridge (NODE_BLUE & NODE_BELLA): polls live `:8095/api/telemetry` (or synthesizes deterministic zero-float edge bursts), encodes 5-trit Tryte5 balanced ternary state + SLEB128 LoRa frames + PackLinkRadar decimeter separation + 79-byte MEM|8 WaveInt frames.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},\
+             {{\"name\":\"browser_state\",\"description\":\"🖥️ Inspect complete live Qwave browser state: active tab, all open tabs, 4K window/viewport dimensions, zoom %, fullscreen, GPU mode, CDP endpoint, downloads, and console error counts.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{}}}}}},\
+             {{\"name\":\"browser_tabs\",\"description\":\"🗂️ Manage browser tabs in Qwave: list all tabs, open a new tab (URL or local file), switch active tab, or close a tab.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"action\":{{\"type\":\"string\",\"enum\":[\"list\",\"new\",\"select\",\"close\"],\"default\":\"list\"}},\"url\":{{\"type\":\"string\",\"description\":\"URL or search query for new tab\"}},\"path\":{{\"type\":\"string\",\"description\":\"Local file path (.md, .tex, .pdf, .docx, .xlsx, .pptx, .mp4, etc.) for new tab\"}},\"tab_id\":{{\"type\":\"integer\",\"description\":\"Target tab ID\"}},\"index\":{{\"type\":\"integer\",\"description\":\"0-based tab index\"}},\"activate\":{{\"type\":\"boolean\",\"default\":true}}}}}}}},\
+             {{\"name\":\"browser_navigate\",\"description\":\"🧭 Navigate the active (or specified) Qwave tab to any web URL, search query, or local document (.md, .tex, .pdf, .docx, .xlsx, .pptx, .odt, .csv, .epub, .mp4, .mkv, .png, directory), or go back/forward/reload/stop.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"url\":{{\"type\":\"string\",\"description\":\"URL, search query, or path\"}},\"path\":{{\"type\":\"string\",\"description\":\"Local file path to open in Qwave Studio\"}},\"action\":{{\"type\":\"string\",\"enum\":[\"goto\",\"back\",\"forward\",\"reload\",\"stop\"],\"default\":\"goto\"}},\"tab_id\":{{\"type\":\"integer\"}},\"wait_ms\":{{\"type\":\"integer\",\"description\":\"Optional wait for page load completion in milliseconds (default: 4000)\"}}}}}}}},\
+             {{\"name\":\"browser_viewport\",\"description\":\"🖼️ Resize Qwave browser window/viewport (including full 4K 3840x2160), set integer zoom %, toggle fullscreen, or toggle toolbar chrome.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"preset\":{{\"type\":\"string\",\"enum\":[\"4k\",\"1440p\",\"1080p\",\"portrait-4k\"]}},\"width\":{{\"type\":\"integer\"}},\"height\":{{\"type\":\"integer\"}},\"zoom_pct\":{{\"type\":\"integer\",\"description\":\"Integer zoom percentage (25..500, default 100)\"}},\"fullscreen\":{{\"type\":\"boolean\"}},\"chrome_visible\":{{\"type\":\"boolean\",\"description\":\"Show or hide navigation toolbar for clean 4K capture\"}}}}}}}},\
+             {{\"name\":\"browser_screenshot\",\"description\":\"📸 Capture a native high-resolution PNG screenshot (up to 4K 3840x2160) of the active Qwave page or entire window, optionally drawing Set-of-Marks numbered boxes over every interactive element and/or saving to disk. Returns a native MCP image block.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"scope\":{{\"type\":\"string\",\"enum\":[\"page\",\"window\"],\"default\":\"page\"}},\"annotate_marks\":{{\"type\":\"boolean\",\"description\":\"Overlay numbered Set-of-Marks boxes on clickable elements (default: false)\",\"default\":false}},\"save_path\":{{\"type\":\"string\",\"description\":\"Optional file path inside container to save PNG\"}}}}}}}},\
+             {{\"name\":\"browser_dom\",\"description\":\"🌳 Extract structured DOM snapshot from the active tab: URL, title, readable text, headings, media elements, forms, and numbered Set-of-Marks interactive elements with integer bounding boxes (x, y, w, h) for deterministic clicking/typing.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"include_html\":{{\"type\":\"boolean\",\"default\":false}},\"max_text_chars\":{{\"type\":\"integer\",\"default\":16000}},\"max_marks\":{{\"type\":\"integer\",\"default\":200}}}}}}}},\
+             {{\"name\":\"browser_interact\",\"description\":\"🖱️⌨️ Drive the live Qwave browser with genuine Qt mouse/keyboard/wheel events and DOM actions: click (by mark_id, CSS selector, visible text, or integer x/y), move/hover, type text, press keys/shortcuts, scroll, or wait for selector/text/load.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"action\":{{\"type\":\"string\",\"enum\":[\"click\",\"move\",\"type\",\"key\",\"scroll\",\"wait\"]}},\"mark_id\":{{\"type\":\"integer\",\"description\":\"Interactive element mark ID from browser_dom / annotated screenshot\"}},\"selector\":{{\"type\":\"string\",\"description\":\"CSS selector\"}},\"text\":{{\"type\":\"string\",\"description\":\"Text to type, match for click, or wait for\"}},\"x\":{{\"type\":\"integer\"}},\"y\":{{\"type\":\"integer\"}},\"button\":{{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"],\"default\":\"left\"}},\"double_click\":{{\"type\":\"boolean\",\"default\":false}},\"key\":{{\"type\":\"string\",\"description\":\"Key name e.g. Enter, Escape, Tab, PageDown, ArrowDown, Space, F11, or shortcut e.g. Ctrl+L\"}},\"modifiers\":{{\"type\":\"array\",\"items\":{{\"type\":\"string\"}}}},\"clear\":{{\"type\":\"boolean\",\"default\":false}},\"submit\":{{\"type\":\"boolean\",\"default\":false}},\"dx\":{{\"type\":\"integer\",\"default\":0}},\"dy\":{{\"type\":\"integer\",\"default\":600}},\"position\":{{\"type\":\"string\",\"enum\":[\"top\",\"bottom\"]}},\"timeout_ms\":{{\"type\":\"integer\",\"default\":5000}}}},\"required\":[\"action\"]}}}},\
+             {{\"name\":\"browser_eval\",\"description\":\"⚡ Execute JavaScript in the active (or specified) Qwave tab and return its JSON-serialized result.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"script\":{{\"type\":\"string\",\"description\":\"JavaScript code or expression to evaluate\"}},\"tab_id\":{{\"type\":\"integer\"}}}},\"required\":[\"script\"]}}}},\
+             {{\"name\":\"browser_media\",\"description\":\"🎬 Inspect or control HTML5 <video> and <audio> elements in the active tab (status, play, pause, toggle, seek_ms, volume_pct, mute, unmute, rate_pct, fullscreen).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"action\":{{\"type\":\"string\",\"enum\":[\"status\",\"play\",\"pause\",\"toggle\",\"seek\",\"mute\",\"unmute\",\"volume\",\"rate\",\"fullscreen\"],\"default\":\"status\"}},\"index\":{{\"type\":\"integer\",\"default\":0}},\"seek_ms\":{{\"type\":\"integer\"}},\"volume_pct\":{{\"type\":\"integer\"}},\"rate_pct\":{{\"type\":\"integer\"}}}}}}}},\
+             {{\"name\":\"browser_print_pdf\",\"description\":\"🖨️ Render the active Qwave page (web, Markdown, TeX, Office) to a PDF file via Chromium/QtWebEngine printToPdf.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"save_path\":{{\"type\":\"string\",\"description\":\"Output PDF file path (default: /tmp/qwave_export.pdf)\"}},\"landscape\":{{\"type\":\"boolean\",\"default\":false}}}}}}}},\
+             {{\"name\":\"browser_console\",\"description\":\"🪵 Read recent browser JavaScript console messages and page errors from the active tab.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"clear\":{{\"type\":\"boolean\",\"default\":false}}}}}}}},\
+             {{\"name\":\"browser_egress\",\"description\":\"🛡️ Query Qwave's Rust sovereign core Category-A egress allowlist (`qw_egress_permits`) for a host.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"host\":{{\"type\":\"string\"}}}},\"required\":[\"host\"]}}}},\
+             {{\"name\":\"extract_document\",\"description\":\"📚 Extract structured Markdown, plain text, metadata, and preview URLs from ANY local document: Markdown (.md), LaTeX/TeX (.tex/.bib), PDF (.pdf), Office (.docx/.doc/.odt/.rtf/.xlsx/.xls/.ods/.csv/.tsv/.pptx/.ppt/.odp), E-book (.epub), Image, Video, or Audio.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Absolute path to the document\"}}}},\"required\":[\"path\"]}}}},\
+             {{\"name\":\"convert_document\",\"description\":\"🔄 Convert a local document between formats using LibreOffice headless, Pandoc, pdflatex, Poppler, or Qwave core (supports pdf, html, md, txt, csv, png).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"path\":{{\"type\":\"string\",\"description\":\"Source file path\"}},\"target_format\":{{\"type\":\"string\",\"enum\":[\"pdf\",\"html\",\"md\",\"txt\",\"csv\",\"png\"],\"default\":\"pdf\"}},\"output_path\":{{\"type\":\"string\",\"description\":\"Optional explicit output file path\"}}}},\"required\":[\"path\"]}}}}\
              ]}}}}"
         )),
         "tools/call" => {
@@ -8885,7 +9163,92 @@ fn handle_mcp_request(req: &str) -> Option<String> {
                 .map(|idx| &params_slice[idx + 12..])
                 .unwrap_or(params_slice);
 
+            let args_obj_json = extract_json_object_slice(params_slice, "arguments")
+                .unwrap_or_else(|| "{}".to_string());
+
+            // Native MCP image content block for 4K screenshots
+            if tool_name == "browser_screenshot" || tool_name == "qwave_browser_screenshot" {
+                let raw_resp = mcp_browser_screenshot_response(&id, &args_obj_json);
+                return Some(raw_resp);
+            }
+
             let out_text = match tool_name.as_str() {
+                "browser_state" | "qwave_browser_state" => {
+                    call_agent_control_text("GET", "/api/agent/state", "")
+                }
+                "browser_tabs" | "qwave_browser_tabs" => {
+                    let act = extract_json_str(args_slice, "action")
+                        .unwrap_or_else(|| "list".to_string());
+                    match act.as_str() {
+                        "new" => call_agent_control_text("POST", "/api/agent/tabs/new", &args_obj_json),
+                        "select" => call_agent_control_text("POST", "/api/agent/tabs/select", &args_obj_json),
+                        "close" => call_agent_control_text("POST", "/api/agent/tabs/close", &args_obj_json),
+                        _ => call_agent_control_text("GET", "/api/agent/tabs", ""),
+                    }
+                }
+                "browser_navigate" | "qwave_browser_navigate" => {
+                    let act = extract_json_str(args_slice, "action")
+                        .unwrap_or_else(|| "goto".to_string());
+                    match act.as_str() {
+                        "back" => call_agent_control_text("POST", "/api/agent/back", &args_obj_json),
+                        "forward" => call_agent_control_text("POST", "/api/agent/forward", &args_obj_json),
+                        "reload" => call_agent_control_text("POST", "/api/agent/reload", &args_obj_json),
+                        "stop" => call_agent_control_text("POST", "/api/agent/stop", &args_obj_json),
+                        _ => call_agent_control_text("POST", "/api/agent/navigate", &args_obj_json),
+                    }
+                }
+                "browser_viewport" | "qwave_browser_viewport" => {
+                    call_agent_control_text("POST", "/api/agent/viewport", &args_obj_json)
+                }
+                "browser_dom" | "qwave_browser_dom" => {
+                    call_agent_control_text("POST", "/api/agent/dom", &args_obj_json)
+                }
+                "browser_interact" | "qwave_browser_interact" => {
+                    let act = extract_json_str(args_slice, "action")
+                        .unwrap_or_else(|| "click".to_string());
+                    let ep = match act.as_str() {
+                        "move" | "hover" => "/api/agent/move",
+                        "type" => "/api/agent/type",
+                        "key" => "/api/agent/key",
+                        "scroll" => "/api/agent/scroll",
+                        "wait" => "/api/agent/wait",
+                        _ => "/api/agent/click",
+                    };
+                    call_agent_control_text("POST", ep, &args_obj_json)
+                }
+                "browser_eval" | "qwave_browser_eval" => {
+                    call_agent_control_text("POST", "/api/agent/eval", &args_obj_json)
+                }
+                "browser_media" | "qwave_browser_media" => {
+                    call_agent_control_text("POST", "/api/agent/media", &args_obj_json)
+                }
+                "browser_print_pdf" | "qwave_browser_print_pdf" => {
+                    call_agent_control_text("POST", "/api/agent/print-pdf", &args_obj_json)
+                }
+                "browser_console" | "qwave_browser_console" => {
+                    let clear = extract_json_bool(args_slice, "clear").unwrap_or(false);
+                    let path = if clear {
+                        "/api/agent/console?clear=1"
+                    } else {
+                        "/api/agent/console"
+                    };
+                    call_agent_control_text("GET", path, "")
+                }
+                "browser_egress" | "qwave_browser_egress" => {
+                    let host = extract_json_str(args_slice, "host").unwrap_or_default();
+                    let permitted = qwave_core::egress::permits(&host);
+                    format!(
+                        "{{\"ok\":true,\"host\":{},\"permitted\":{permitted}}}",
+                        markdown_source_literal(&host)
+                    )
+                }
+                "extract_document" | "qwave_extract_document" => {
+                    let path_s = extract_json_str(args_slice, "path").unwrap_or_default();
+                    extract_document_json(&PathBuf::from(&path_s))
+                }
+                "convert_document" | "qwave_convert_document" => {
+                    convert_document_from_json(&args_obj_json)
+                }
                 "speak" | "qwave_speak" => {
                     let raw_text = extract_json_str(args_slice, "text")
                         .unwrap_or_else(|| "Hello from Qwave!".to_string());
@@ -14004,5 +14367,928 @@ fn render_timeline_slate_html(range: &str) -> String {
   <script>{WAVE_CANVAS_SCRIPT}</script>
 </body>
 </html>"#
+    )
+}
+
+// ── Container, 4K Media Range Streaming, Office/TeX/Media Conversion & AI Control Bridge ──
+
+fn authorize_agent_http(auth_header: &str) -> bool {
+    let Ok(expected) = env::var("QWAVE_API_TOKEN") else {
+        return true;
+    };
+    let expected = expected.trim();
+    if expected.is_empty() {
+        return true;
+    }
+    let Some(token) = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
+}
+
+fn qwave_cache_dir(subdir: &str) -> PathBuf {
+    let base = env::var("XDG_CACHE_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = base.join("qwave").join(subdir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn cache_key_for_path(path: &Path, salt: &str) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mtime = file_mtime_ms(path);
+    let material = format!("{}|{}|{}|{}", canonical.display(), size, mtime, salt);
+    let digest = sha256(material.as_bytes());
+    hex_encode(&digest[..16])
+}
+
+fn command_exists(bin: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn has_tex_pdf_compiler() -> bool {
+    command_exists("pdflatex") || command_exists("xelatex") || command_exists("tectonic")
+}
+
+/// Stream any file with RFC 9110 `Accept-Ranges: bytes` and `206 Partial Content`
+/// in bounded 64 KiB chunks (supports 4K multi-GB video seeking & large PDFs without OOM).
+fn serve_file_ranged(
+    stream: &mut TcpStream,
+    path: &Path,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> std::io::Result<()> {
+    let Ok(meta) = fs::metadata(path) else {
+        return send_response(stream, "404 Not Found", "text/plain", b"not found");
+    };
+    if !meta.is_file() {
+        return send_response(stream, "404 Not Found", "text/plain", b"not a file");
+    }
+    let total_len = meta.len();
+    let mime = guess_mime(path);
+    let disposition = if mime == "application/pdf" {
+        "Content-Disposition: inline\r\n"
+    } else {
+        ""
+    };
+
+    let (status, start, end, content_range_hdr) = if let Some(rh) = range_header {
+        if let Some((s, e)) = parse_byte_range(rh, total_len) {
+            (
+                "206 Partial Content",
+                s,
+                e,
+                format!("Content-Range: bytes {s}-{e}/{total_len}\r\n"),
+            )
+        } else {
+            let hdr = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\n\
+                 Content-Range: bytes */{total_len}\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            stream.write_all(hdr.as_bytes())?;
+            return stream.flush();
+        }
+    } else {
+        (
+            "200 OK",
+            0u64,
+            total_len.saturating_sub(1),
+            String::new(),
+        )
+    };
+
+    let send_len = if total_len == 0 {
+        0u64
+    } else {
+        end.saturating_sub(start).saturating_add(1)
+    };
+
+    let header = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {mime}\r\n\
+         {disposition}\
+         Accept-Ranges: bytes\r\n\
+         {content_range_hdr}\
+         Content-Length: {send_len}\r\n\
+         Cache-Control: no-store\r\n\
+         X-Sovereign-Engine: qwave-core/0.4.2\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes())?;
+    if head_only || send_len == 0 {
+        return stream.flush();
+    }
+
+    let mut file = fs::File::open(path)?;
+    if start > 0 {
+        file.seek(SeekFrom::Start(start))?;
+    }
+    let mut remaining = send_len;
+    let mut buf = [0u8; 65536];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        let n = file.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        stream.write_all(&buf[..n])?;
+        remaining -= n as u64;
+    }
+    stream.flush()
+}
+
+fn convert_office_to_cached_pdf(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_file() {
+        return Err(format!("file not found: {}", path.display()));
+    }
+    let cache_dir = qwave_cache_dir("office_pdf");
+    let key = cache_key_for_path(path, "lo_pdf_v1");
+    let cached_pdf = cache_dir.join(format!("{key}.pdf"));
+    if cached_pdf.is_file() {
+        return Ok(cached_pdf);
+    }
+
+    let lo_bin = if command_exists("soffice") {
+        "soffice"
+    } else if command_exists("libreoffice") {
+        "libreoffice"
+    } else {
+        return Err("libreoffice/soffice is not installed".to_string());
+    };
+
+    let work_dir = cache_dir.join(format!("work_{key}"));
+    let profile_dir = cache_dir.join(format!("profile_{key}"));
+    let _ = fs::create_dir_all(&work_dir);
+    let _ = fs::create_dir_all(&profile_dir);
+
+    let out = Command::new(lo_bin)
+        .arg(format!(
+            "-env:UserInstallation=file://{}",
+            profile_dir.display()
+        ))
+        .arg("--headless")
+        .arg("--nologo")
+        .arg("--nofirststartwizard")
+        .arg("--norestore")
+        .arg("--convert-to")
+        .arg("pdf")
+        .arg("--outdir")
+        .arg(&work_dir)
+        .arg(path)
+        .output()
+        .map_err(|e| format!("failed spawning {lo_bin}: {e}"))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::remove_dir_all(&profile_dir);
+        return Err(format!("LibreOffice conversion failed: {}", stderr.trim()));
+    }
+
+    let produced = fs::read_dir(&work_dir)
+        .ok()
+        .and_then(|mut it| {
+            it.find_map(|e| {
+                let p = e.ok()?.path();
+                if p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("pdf"))
+                    .unwrap_or(false)
+                {
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| "LibreOffice produced no PDF output".to_string())?;
+
+    let tmp_target = cache_dir.join(format!("{key}.pdf.tmp"));
+    fs::copy(&produced, &tmp_target).map_err(|e| format!("failed staging cached PDF: {e}"))?;
+    fs::rename(&tmp_target, &cached_pdf).map_err(|e| format!("failed committing cached PDF: {e}"))?;
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&profile_dir);
+    Ok(cached_pdf)
+}
+
+fn compile_tex_to_cached_pdf(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_file() {
+        return Err(format!("file not found: {}", path.display()));
+    }
+    let cache_dir = qwave_cache_dir("tex_pdf");
+    let key = cache_key_for_path(path, "tex_pdf_v1");
+    let cached_pdf = cache_dir.join(format!("{key}.pdf"));
+    if cached_pdf.is_file() {
+        return Ok(cached_pdf);
+    }
+
+    let work_dir = cache_dir.join(format!("work_{key}"));
+    let _ = fs::create_dir_all(&work_dir);
+    let parent_dir = path.parent().unwrap_or_else(|| Path::new("."));
+
+    let result = if command_exists("tectonic") {
+        Command::new("tectonic")
+            .arg("--outdir")
+            .arg(&work_dir)
+            .arg(path)
+            .current_dir(parent_dir)
+            .output()
+    } else if command_exists("pdflatex") {
+        Command::new("pdflatex")
+            .args([
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-no-shell-escape",
+                "-output-directory",
+            ])
+            .arg(&work_dir)
+            .arg(path)
+            .current_dir(parent_dir)
+            .output()
+    } else if command_exists("xelatex") {
+        Command::new("xelatex")
+            .args([
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-no-shell-escape",
+                "-output-directory",
+            ])
+            .arg(&work_dir)
+            .arg(path)
+            .current_dir(parent_dir)
+            .output()
+    } else {
+        return Err("no LaTeX compiler (pdflatex/xelatex/tectonic) installed".to_string());
+    };
+
+    let out = result.map_err(|e| format!("failed spawning TeX compiler: {e}"))?;
+    let produced = fs::read_dir(&work_dir).ok().and_then(|mut it| {
+        it.find_map(|e| {
+            let p = e.ok()?.path();
+            if p.extension()
+                .and_then(|x| x.to_str())
+                .map(|x| x.eq_ignore_ascii_case("pdf"))
+                .unwrap_or(false)
+            {
+                Some(p)
+            } else {
+                None
+            }
+        })
+    });
+
+    let Some(pdf_file) = produced else {
+        let log_tail = String::from_utf8_lossy(&out.stdout);
+        let tail: String = log_tail
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let _ = fs::remove_dir_all(&work_dir);
+        return Err(format!("TeX PDF compilation failed: {tail}"));
+    };
+
+    let tmp_target = cache_dir.join(format!("{key}.pdf.tmp"));
+    fs::copy(&pdf_file, &tmp_target).map_err(|e| format!("failed staging TeX PDF: {e}"))?;
+    fs::rename(&tmp_target, &cached_pdf).map_err(|e| format!("failed committing TeX PDF: {e}"))?;
+    let _ = fs::remove_dir_all(&work_dir);
+    Ok(cached_pdf)
+}
+
+fn transcode_media_to_cached_webm(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_file() {
+        return Err(format!("media file not found: {}", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "webm" || ext == "ogv" {
+        return Ok(path.to_path_buf());
+    }
+    let cache_dir = qwave_cache_dir("media_webm");
+    let key = cache_key_for_path(path, "webm_vp9_v1");
+    let cached = cache_dir.join(format!("{key}.webm"));
+    if cached.is_file() {
+        return Ok(cached);
+    }
+    let tmp = cache_dir.join(format!("{key}.tmp.webm"));
+
+    // Fast Chromium-universal WebM (VP8/VP9 + Opus) so every 4K container (H.264/HEVC/MKV/MOV/AVI)
+    // plays reliably across both amd64 and arm64 Qt6 WebEngine builds!
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args([
+            "-c:v",
+            "libvpx",
+            "-b:v",
+            "6M",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "6",
+            "-row-mt",
+            "1",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "128k",
+            "-f",
+            "webm",
+        ])
+        .arg(&tmp)
+        .status()
+        .map_err(|e| format!("failed spawning ffmpeg: {e}"))?;
+
+    if !status.success() || !tmp.is_file() {
+        let _ = fs::remove_file(&tmp);
+        return Err("ffmpeg WebM transcode failed".to_string());
+    }
+    fs::rename(&tmp, &cached).map_err(|e| format!("failed committing transcoded WebM: {e}"))?;
+    Ok(cached)
+}
+
+fn prepare_office_view(
+    path: &Path,
+    kind: DocumentKind,
+) -> (Option<String>, usize, String, String) {
+    let mut pdf_url: Option<String> = None;
+    let mut page_count = 0usize;
+    let mut extracted_md = String::new();
+    let mut notes: Vec<&str> = Vec::new();
+
+    if kind.is_libreoffice_convertible() {
+        if let Ok(pdf_path) = convert_office_to_cached_pdf(path) {
+            pdf_url = Some(format!(
+                "/api/office/pdf?path={}",
+                url_encode(&path.to_string_lossy())
+            ));
+            let extract = extract_pdf_document(&pdf_path);
+            page_count = extract.page_count;
+            notes.push("LibreOffice Headless PDF");
+            if extracted_md.is_empty() && !extract.pages.is_empty() {
+                let mut buf = String::new();
+                for (idx, pg) in extract.pages.iter().take(40).enumerate() {
+                    if !pg.trim().is_empty() {
+                        buf.push_str(&format!("### Page {}\n\n{}\n\n", idx + 1, pg.trim()));
+                    }
+                }
+                extracted_md = buf;
+            }
+        }
+    }
+
+    if kind == DocumentKind::Spreadsheet
+        && (command_exists("soffice") || command_exists("libreoffice"))
+    {
+        let lo_bin = if command_exists("soffice") {
+            "soffice"
+        } else {
+            "libreoffice"
+        };
+        let cache_dir = qwave_cache_dir("office_csv");
+        let key = cache_key_for_path(path, "lo_csv_v1");
+        let work_dir = cache_dir.join(format!("work_{key}"));
+        let profile_dir = cache_dir.join(format!("profile_{key}"));
+        let _ = fs::create_dir_all(&work_dir);
+        let _ = fs::create_dir_all(&profile_dir);
+        if let Ok(out) = Command::new(lo_bin)
+            .arg(format!(
+                "-env:UserInstallation=file://{}",
+                profile_dir.display()
+            ))
+            .args([
+                "--headless",
+                "--nologo",
+                "--nofirststartwizard",
+                "--norestore",
+                "--convert-to",
+                "csv",
+                "--outdir",
+            ])
+            .arg(&work_dir)
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                if let Some(csv_file) = fs::read_dir(&work_dir).ok().and_then(|mut it| {
+                    it.find_map(|e| {
+                        let p = e.ok()?.path();
+                        if p.extension()
+                            .and_then(|x| x.to_str())
+                            .map(|x| x.eq_ignore_ascii_case("csv"))
+                            .unwrap_or(false)
+                        {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    })
+                }) {
+                    if let Ok(raw_csv) = fs::read_to_string(&csv_file) {
+                        let fname = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Spreadsheet");
+                        let table_md = format_csv_to_markdown(fname, &raw_csv, false);
+                        if !table_md.trim().is_empty() {
+                            extracted_md = table_md;
+                            notes.push("Lossless CSV Table");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&work_dir);
+        let _ = fs::remove_dir_all(&profile_dir);
+    }
+
+    if command_exists("pandoc")
+        && matches!(kind, DocumentKind::WordDoc | DocumentKind::Ebook)
+    {
+        if let Ok(out) = Command::new("pandoc")
+            .arg(path)
+            .args(["-t", "gfm", "--wrap=none"])
+            .output()
+        {
+            if out.status.success() {
+                let md = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !md.is_empty() {
+                    extracted_md = md;
+                    notes.push("Pandoc GFM");
+                }
+            }
+        }
+    }
+
+    (pdf_url, page_count, extracted_md, notes.join(" + "))
+}
+
+fn extract_document_json(path: &Path) -> String {
+    if !path.exists() {
+        return format!(
+            "{{\"ok\":false,\"error\":\"path does not exist\",\"path\":{}}}",
+            markdown_source_literal(&path.to_string_lossy())
+        );
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = if path.is_dir() {
+        "directory"
+    } else {
+        classify_extension(&ext).as_str()
+    };
+    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let enc_path = url_encode(&path.to_string_lossy());
+    let (title, source, compiled) = load_and_compile(path);
+    let preview_pdf_url = if is_pdf_extension(&ext) {
+        format!("/asset?path={enc_path}")
+    } else if is_office_extension(&ext) && !is_csv_extension(&ext) {
+        format!("/api/office/pdf?path={enc_path}")
+    } else if is_tex_extension(&ext) && has_tex_pdf_compiler() {
+        format!("/api/tex/pdf?path={enc_path}")
+    } else {
+        String::new()
+    };
+    let asset_url = format!("/asset?path={enc_path}");
+    let view_url = format!("/view?path={enc_path}");
+    let mut text_preview = source;
+    if text_preview.len() > 65536 {
+        let mut cut = 65536;
+        while !text_preview.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text_preview.truncate(cut);
+    }
+
+    format!(
+        "{{\"ok\":true,\"kind\":{},\"title\":{},\"path\":{},\"size_bytes\":{size_bytes},\"view_url\":{},\"asset_url\":{},\"preview_pdf_url\":{},\"toc_entries\":{},\"text\":{}}}",
+        markdown_source_literal(kind),
+        markdown_source_literal(&title),
+        markdown_source_literal(&path.to_string_lossy()),
+        markdown_source_literal(&view_url),
+        markdown_source_literal(&asset_url),
+        markdown_source_literal(&preview_pdf_url),
+        compiled.toc.len(),
+        markdown_source_literal(&text_preview),
+    )
+}
+
+fn convert_document_from_json(req_str: &str) -> String {
+    let Some(path_str) = extract_json_str(req_str, "path") else {
+        return "{\"ok\":false,\"error\":\"missing path\"}".to_string();
+    };
+    let target_fmt = extract_json_str(req_str, "target_format")
+        .unwrap_or_else(|| "pdf".to_string())
+        .to_ascii_lowercase();
+    let explicit_out = extract_json_str(req_str, "output_path").map(PathBuf::from);
+    let src = PathBuf::from(&path_str);
+    if !src.is_file() {
+        return format!(
+            "{{\"ok\":false,\"error\":\"source file not found\",\"path\":{}}}",
+            markdown_source_literal(&path_str)
+        );
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let kind = classify_extension(&ext);
+    let out_dir = qwave_cache_dir("exports");
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("qwave_doc");
+    let out_path = explicit_out.unwrap_or_else(|| out_dir.join(format!("{stem}.{target_fmt}")));
+
+    let res: Result<PathBuf, String> = match target_fmt.as_str() {
+        "pdf" => {
+            if kind == DocumentKind::Pdf {
+                fs::copy(&src, &out_path)
+                    .map(|_| out_path.clone())
+                    .map_err(|e| e.to_string())
+            } else if kind == DocumentKind::Tex {
+                compile_tex_to_cached_pdf(&src).and_then(|p| {
+                    fs::copy(&p, &out_path)
+                        .map(|_| out_path.clone())
+                        .map_err(|e| e.to_string())
+                })
+            } else if kind.is_libreoffice_convertible() {
+                convert_office_to_cached_pdf(&src).and_then(|p| {
+                    fs::copy(&p, &out_path)
+                        .map(|_| out_path.clone())
+                        .map_err(|e| e.to_string())
+                })
+            } else if command_exists("pandoc") {
+                Command::new("pandoc")
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(&out_path)
+                    .status()
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        if s.success() && out_path.is_file() {
+                            Ok(out_path.clone())
+                        } else {
+                            Err("pandoc PDF conversion failed".to_string())
+                        }
+                    })
+            } else {
+                Err("unsupported source format for PDF conversion".to_string())
+            }
+        }
+        "html" => {
+            let (title, source, compiled) = load_and_compile(&src);
+            let html = render_full_page(&src, &title, &source, &compiled, None, true);
+            fs::write(&out_path, html.as_bytes())
+                .map(|_| out_path.clone())
+                .map_err(|e| e.to_string())
+        }
+        "md" | "txt" => {
+            let (_title, source, _compiled) = load_and_compile(&src);
+            fs::write(&out_path, source.as_bytes())
+                .map(|_| out_path.clone())
+                .map_err(|e| e.to_string())
+        }
+        "csv" => {
+            if kind == DocumentKind::Csv {
+                fs::copy(&src, &out_path)
+                    .map(|_| out_path.clone())
+                    .map_err(|e| e.to_string())
+            } else if command_exists("soffice") || command_exists("libreoffice") {
+                let lo = if command_exists("soffice") {
+                    "soffice"
+                } else {
+                    "libreoffice"
+                };
+                let tmp_dir = qwave_cache_dir("csv_export");
+                Command::new(lo)
+                    .args(["--headless", "--nologo", "--convert-to", "csv", "--outdir"])
+                    .arg(&tmp_dir)
+                    .arg(&src)
+                    .status()
+                    .map_err(|e| e.to_string())
+                    .and_then(|status| {
+                        if !status.success() {
+                            Err("LibreOffice CSV conversion failed".to_string())
+                        } else {
+                            let produced = tmp_dir.join(format!("{stem}.csv"));
+                            fs::copy(&produced, &out_path)
+                                .map(|_| out_path.clone())
+                                .map_err(|e| e.to_string())
+                        }
+                    })
+            } else {
+                Err("LibreOffice not available for CSV conversion".to_string())
+            }
+        }
+        "png" => {
+            let pdf_src = if kind == DocumentKind::Pdf {
+                Ok(src.clone())
+            } else if kind == DocumentKind::Tex {
+                compile_tex_to_cached_pdf(&src)
+            } else if kind.is_libreoffice_convertible() {
+                convert_office_to_cached_pdf(&src)
+            } else {
+                Err("source must be PDF, TeX, or Office document for PNG page render".to_string())
+            };
+            pdf_src.and_then(|pdf| {
+                let prefix = out_path.with_extension("");
+                let status = Command::new("pdftoppm")
+                    .args(["-png", "-r", "200", "-f", "1", "-l", "1", "-singlefile"])
+                    .arg(&pdf)
+                    .arg(&prefix)
+                    .status()
+                    .map_err(|e| e.to_string())?;
+                let rendered = prefix.with_extension("png");
+                if status.success() && rendered.is_file() {
+                    if rendered != out_path {
+                        let _ = fs::rename(&rendered, &out_path);
+                    }
+                    Ok(out_path.clone())
+                } else {
+                    Err("pdftoppm render failed".to_string())
+                }
+            })
+        }
+        other => Err(format!("unsupported target_format: {other}")),
+    };
+
+    match res {
+        Ok(final_path) => {
+            let bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+            format!(
+                "{{\"ok\":true,\"format\":{},\"output_path\":{},\"bytes\":{bytes}}}",
+                markdown_source_literal(&target_fmt),
+                markdown_source_literal(&final_path.to_string_lossy())
+            )
+        }
+        Err(e) => format!(
+            "{{\"ok\":false,\"error\":{}}}",
+            markdown_source_literal(&e)
+        ),
+    }
+}
+
+fn agent_control_host_port() -> (String, u16) {
+    let raw = env::var("QWAVE_CONTROL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:42124".to_string());
+    let stripped = raw
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| raw.trim().strip_prefix("https://"))
+        .unwrap_or(raw.trim());
+    let host_port = stripped.split('/').next().unwrap_or("127.0.0.1:42124");
+    if let Some((h, p)) = host_port.rsplit_once(':') {
+        let port = p.parse::<u16>().unwrap_or(42124);
+        (h.to_string(), port)
+    } else {
+        (host_port.to_string(), 42124)
+    }
+}
+
+fn call_agent_control_raw(
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+) -> Result<(u16, String, Vec<u8>), String> {
+    let (host, port) = agent_control_host_port();
+    let addr = format!("{host}:{port}");
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("qwave-qt agent control unreachable at {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let token_hdr = env::var("QWAVE_CONTROL_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|t| format!("Authorization: Bearer {}\r\n", t.trim()))
+        .unwrap_or_default();
+
+    let req_hdr = format!(
+        "{method} {path_and_query} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         {token_hdr}\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(req_hdr.as_bytes())
+        .map_err(|e| format!("write header failed: {e}"))?;
+    if !body.is_empty() {
+        stream
+            .write_all(body)
+            .map_err(|e| format!("write body failed: {e}"))?;
+    }
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response failed: {e}"))?;
+
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from qwave-qt".to_string())?;
+    let header_str = String::from_utf8_lossy(&raw[..split]);
+    let status_code = header_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(502);
+    let mut content_type = "application/json".to_string();
+    for line in header_str.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_string();
+            }
+        }
+    }
+    Ok((status_code, content_type, raw[split + 4..].to_vec()))
+}
+
+fn call_agent_control_text(method: &str, path_and_query: &str, body_json: &str) -> String {
+    match call_agent_control_raw(method, path_and_query, body_json.as_bytes()) {
+        Ok((_code, _ct, bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => format!("{{\"ok\":false,\"error\":{}}}", markdown_source_literal(&e)),
+    }
+}
+
+fn proxy_agent_http_to_stream(
+    stream: &mut TcpStream,
+    method: &str,
+    raw_target: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    match call_agent_control_raw(method, raw_target, body) {
+        Ok((code, ct, bytes)) => {
+            let status = match code {
+                200 => "200 OK",
+                201 => "201 Created",
+                204 => "204 No Content",
+                400 => "400 Bad Request",
+                401 => "401 Unauthorized",
+                403 => "403 Forbidden",
+                404 => "404 Not Found",
+                500 => "500 Internal Server Error",
+                _ => "200 OK",
+            };
+            send_response(stream, status, &ct, &bytes)
+        }
+        Err(e) => {
+            let msg = format!("{{\"ok\":false,\"error\":{}}}", markdown_source_literal(&e));
+            send_response(stream, "502 Bad Gateway", "application/json", msg.as_bytes())
+        }
+    }
+}
+
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let triple = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn extract_json_object_slice(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    if !rest.starts_with('{') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[..=idx].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn mcp_browser_screenshot_response(id: &str, args_obj_json: &str) -> String {
+    match call_agent_control_raw("POST", "/api/agent/screenshot", args_obj_json.as_bytes()) {
+        Ok((200, ct, bytes)) if ct.starts_with("image/") => {
+            let b64 = base64_encode_bytes(&bytes);
+            let dims = sniff_image_dimensions(&bytes);
+            let (w, h) = dims.unwrap_or((0, 0));
+            let save_path = extract_json_str(args_obj_json, "save_path").unwrap_or_default();
+            let meta = format!(
+                "{{\"ok\":true,\"mime\":{},\"width\":{w},\"height\":{h},\"bytes\":{},\"save_path\":{}}}",
+                markdown_source_literal(&ct),
+                bytes.len(),
+                markdown_source_literal(&save_path)
+            );
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"image\",\"mimeType\":{},\"data\":{}}},{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                markdown_source_literal(&ct),
+                markdown_source_literal(&b64),
+                markdown_source_literal(&meta),
+            )
+        }
+        Ok((_code, _ct, bytes)) => {
+            let txt = String::from_utf8_lossy(&bytes).into_owned();
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                markdown_source_literal(&txt)
+            )
+        }
+        Err(e) => {
+            let txt = format!("{{\"ok\":false,\"error\":{}}}", markdown_source_literal(&e));
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}}}",
+                markdown_source_literal(&txt)
+            )
+        }
+    }
+}
+
+fn build_studio_health_json() -> String {
+    let has_libreoffice = command_exists("soffice") || command_exists("libreoffice");
+    let has_pdflatex = command_exists("pdflatex");
+    let has_xelatex = command_exists("xelatex");
+    let has_tectonic = command_exists("tectonic");
+    let has_pandoc = command_exists("pandoc");
+    let has_pdftotext = command_exists("pdftotext");
+    let has_ffmpeg = command_exists("ffmpeg");
+    let has_xdotool = command_exists("xdotool");
+    let has_nvidia = Path::new("/dev/nvidia0").exists();
+    let has_dri = Path::new("/dev/dri/renderD128").exists() || Path::new("/dev/dri/card0").exists();
+    let browser_control_ok = call_agent_control_raw("GET", "/api/agent/health", b"")
+        .map(|(code, _, _)| code == 200)
+        .unwrap_or(false);
+    let arch = std::env::consts::ARCH;
+
+    format!(
+        "{{\"ok\":true,\"service\":\"qwave-studio\",\"version\":\"0.4.2\",\"arch\":{},\"browser_control_connected\":{browser_control_ok},\"gpu\":{{\"nvidia_dev\":{has_nvidia},\"dri_dev\":{has_dri}}},\"tools\":{{\"libreoffice\":{has_libreoffice},\"pdflatex\":{has_pdflatex},\"xelatex\":{has_xelatex},\"tectonic\":{has_tectonic},\"pandoc\":{has_pandoc},\"pdftotext\":{has_pdftotext},\"ffmpeg\":{has_ffmpeg},\"xdotool\":{has_xdotool}}}}}",
+        markdown_source_literal(arch),
     )
 }

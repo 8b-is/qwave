@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""qwave-ctl — Zero-dependency CLI controller for the Qwave Sovereign Linux 4K Container.
+
+Works both inside the container and from any Linux/macOS host pointing at:
+  QWAVE_STUDIO_URL  (default http://127.0.0.1:42123)
+  QWAVE_CONTROL_URL (default http://127.0.0.1:42124)
+  QWAVE_API_TOKEN   (optional Bearer token)
+
+Zero floating-point arithmetic (`FAMILY_CONTEXT.md` §3).
+"""
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+STUDIO_URL = os.environ.get("QWAVE_STUDIO_URL", "http://127.0.0.1:42123").rstrip("/")
+CONTROL_URL = os.environ.get("QWAVE_CONTROL_URL", "http://127.0.0.1:42124").rstrip("/")
+TOKEN = os.environ.get("QWAVE_CONTROL_TOKEN", os.environ.get("QWAVE_API_TOKEN", "")).strip()
+
+
+def http_req(base_url, method, path, payload=None, raw_response=False):
+    url = f"{base_url}{path}"
+    data = None
+    headers = {}
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            body = resp.read()
+            if raw_response:
+                return resp.status, resp.headers.get("Content-Type", ""), body
+            return resp.status, body.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read()
+        if raw_response:
+            return exc.code, exc.headers.get("Content-Type", ""), body
+        return exc.code, body.decode("utf-8", errors="replace")
+    except urllib.error.URLError as exc:
+        msg = json.dumps({"ok": False, "error": f"connection failed to {url}: {exc.reason}"})
+        if raw_response:
+            return 502, "application/json", msg.encode("utf-8")
+        return 502, msg
+
+
+def print_json_str(raw):
+    try:
+        obj = json.loads(raw)
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+    except Exception:
+        print(raw)
+
+
+def usage():
+    print(
+        """qwave-ctl — Full AI Agent & Human CLI Control for Qwave 4K Linux Container
+
+Usage:
+  qwave-ctl health
+  qwave-ctl state
+  qwave-ctl tabs
+  qwave-ctl new-tab <url-or-path> [--background]
+  qwave-ctl select-tab <tab-id>
+  qwave-ctl close-tab <tab-id>
+  qwave-ctl open <url-or-path> [--wait-ms 4000]
+  qwave-ctl back | forward | reload | stop
+  qwave-ctl viewport <preset:4k|1440p|1080p|portrait-4k | width height> [--zoom 100] [--fullscreen] [--no-chrome]
+  qwave-ctl screenshot <out.png> [--window] [--marks] [--jpeg]
+  qwave-ctl dom [--html] [--max-text 16000]
+  qwave-ctl click (--mark ID | --selector CSS | --text TEXT | --xy X Y) [--right|--middle] [--double]
+  qwave-ctl move <x> <y>
+  qwave-ctl type <text> [--mark ID | --selector CSS] [--clear] [--submit] [--native]
+  qwave-ctl key <key-or-shortcut>
+  qwave-ctl scroll (--dy N [--dx N] | --top | --bottom | --selector CSS)
+  qwave-ctl wait (--selector CSS | --text TEXT | --url SUBSTR | --loaded) [--timeout-ms 5000]
+  qwave-ctl eval <javascript>
+  qwave-ctl media <status|play|pause|toggle|seek|mute|unmute|volume|rate|fullscreen> [--ms N] [--pct N]
+  qwave-ctl print-pdf <out.pdf> [--landscape]
+  qwave-ctl console [--clear]
+  qwave-ctl downloads
+  qwave-ctl clipboard [set-text]
+  qwave-ctl egress <host>
+  qwave-ctl extract <file-path>
+  qwave-ctl convert <file-path> <pdf|html|md|txt|csv|png> [output-path]
+  qwave-ctl mcp-list
+  qwave-ctl mcp-call <tool-name> '<json-args>'
+  qwave-ctl gpu"""
+    )
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        usage()
+        return 0
+
+    cmd = args[0]
+    rest = args[1:]
+
+    if cmd == "health":
+        _, studio = http_req(STUDIO_URL, "GET", "/api/health")
+        _, ctrl = http_req(CONTROL_URL, "GET", "/api/agent/health")
+        print(json.dumps({"studio": json.loads(studio), "browser_control": json.loads(ctrl)}, indent=2))
+        return 0
+
+    if cmd == "state":
+        code, body = http_req(CONTROL_URL, "GET", "/api/agent/state")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "tabs":
+        code, body = http_req(CONTROL_URL, "GET", "/api/agent/tabs")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "new-tab":
+        if not rest:
+            print("missing target url or path", file=sys.stderr)
+            return 2
+        target = rest[0]
+        activate = "--background" not in rest
+        payload = {"path": target, "activate": activate} if target.startswith("/") else {"url": target, "activate": activate}
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/tabs/new", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "select-tab":
+        if not rest:
+            return 2
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/tabs/select", {"tab_id": int(rest[0])})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "close-tab":
+        if not rest:
+            return 2
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/tabs/close", {"tab_id": int(rest[0])})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd in ("open", "navigate", "goto"):
+        if not rest:
+            print("missing url or path", file=sys.stderr)
+            return 2
+        target = rest[0]
+        wait_ms = 4000
+        if "--wait-ms" in rest:
+            idx = rest.index("--wait-ms")
+            if idx + 1 < len(rest):
+                wait_ms = int(rest[idx + 1])
+        payload = {"wait_ms": wait_ms}
+        if target.startswith("/"):
+            payload["path"] = target
+        else:
+            payload["url"] = target
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/navigate", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd in ("back", "forward", "reload", "stop"):
+        code, body = http_req(CONTROL_URL, "POST", f"/api/agent/{cmd}", {})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "viewport":
+        payload = {}
+        i = 0
+        pos = []
+        while i < len(rest):
+            tok = rest[i]
+            if tok == "--zoom" and i + 1 < len(rest):
+                payload["zoom_pct"] = int(rest[i + 1])
+                i += 2
+            elif tok == "--fullscreen":
+                payload["fullscreen"] = True
+                i += 1
+            elif tok == "--windowed":
+                payload["fullscreen"] = False
+                i += 1
+            elif tok == "--no-chrome":
+                payload["chrome_visible"] = False
+                i += 1
+            elif tok == "--chrome":
+                payload["chrome_visible"] = True
+                i += 1
+            else:
+                pos.append(tok)
+                i += 1
+        if len(pos) == 1:
+            payload["preset"] = pos[0]
+        elif len(pos) >= 2:
+            payload["width"] = int(pos[0])
+            payload["height"] = int(pos[1])
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/viewport", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "screenshot":
+        out_path = rest[0] if rest and not rest[0].startswith("--") else "/tmp/qwave_screenshot.png"
+        payload = {
+            "scope": "window" if "--window" in rest else "page",
+            "annotate_marks": "--marks" in rest,
+            "format": "jpeg" if "--jpeg" in rest else "png",
+        }
+        code, ctype, raw = http_req(CONTROL_URL, "POST", "/api/agent/screenshot", payload, raw_response=True)
+        if code != 200 or not ctype.startswith("image/"):
+            print(raw.decode("utf-8", errors="replace"), file=sys.stderr)
+            return 1
+        with open(out_path, "wb") as f:
+            f.write(raw)
+        print(json.dumps({"ok": True, "path": out_path, "bytes": len(raw), "mime": ctype}))
+        return 0
+
+    if cmd == "dom":
+        payload = {"include_html": "--html" in rest}
+        if "--max-text" in rest:
+            idx = rest.index("--max-text")
+            if idx + 1 < len(rest):
+                payload["max_text_chars"] = int(rest[idx + 1])
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/dom", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "click":
+        payload = {"double_click": "--double" in rest}
+        if "--right" in rest:
+            payload["button"] = "right"
+        elif "--middle" in rest:
+            payload["button"] = "middle"
+        if "--mark" in rest:
+            payload["mark_id"] = int(rest[rest.index("--mark") + 1])
+        elif "--selector" in rest:
+            payload["selector"] = rest[rest.index("--selector") + 1]
+        elif "--text" in rest:
+            payload["text"] = rest[rest.index("--text") + 1]
+        elif "--xy" in rest:
+            idx = rest.index("--xy")
+            payload["x"] = int(rest[idx + 1])
+            payload["y"] = int(rest[idx + 2])
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/click", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "move":
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/move", {"x": int(rest[0]), "y": int(rest[1])})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "type":
+        if not rest:
+            return 2
+        payload = {
+            "text": rest[0],
+            "clear": "--clear" in rest,
+            "submit": "--submit" in rest,
+            "native_keys": "--native" in rest,
+        }
+        if "--mark" in rest:
+            payload["mark_id"] = int(rest[rest.index("--mark") + 1])
+        if "--selector" in rest:
+            payload["selector"] = rest[rest.index("--selector") + 1]
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/type", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "key":
+        if not rest:
+            return 2
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/key", {"key": rest[0]})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "scroll":
+        payload = {}
+        if "--top" in rest:
+            payload["position"] = "top"
+        elif "--bottom" in rest:
+            payload["position"] = "bottom"
+        elif "--selector" in rest:
+            payload["selector"] = rest[rest.index("--selector") + 1]
+        else:
+            payload["dx"] = int(rest[rest.index("--dx") + 1]) if "--dx" in rest else 0
+            payload["dy"] = int(rest[rest.index("--dy") + 1]) if "--dy" in rest else 600
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/scroll", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "wait":
+        payload = {}
+        if "--selector" in rest:
+            payload["selector"] = rest[rest.index("--selector") + 1]
+        if "--text" in rest:
+            payload["text"] = rest[rest.index("--text") + 1]
+        if "--url" in rest:
+            payload["url_contains"] = rest[rest.index("--url") + 1]
+        if "--loaded" in rest:
+            payload["loaded"] = True
+        if "--timeout-ms" in rest:
+            payload["timeout_ms"] = int(rest[rest.index("--timeout-ms") + 1])
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/wait", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "eval":
+        if not rest:
+            return 2
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/eval", {"script": rest[0]})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "media":
+        action = rest[0] if rest else "status"
+        payload = {"action": action}
+        if "--ms" in rest:
+            payload["seek_ms"] = int(rest[rest.index("--ms") + 1])
+        if "--pct" in rest:
+            val = int(rest[rest.index("--pct") + 1])
+            if action == "rate":
+                payload["rate_pct"] = val
+            else:
+                payload["volume_pct"] = val
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/media", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "print-pdf":
+        out_path = rest[0] if rest and not rest[0].startswith("--") else "/tmp/qwave_export.pdf"
+        payload = {"save_path": out_path, "landscape": "--landscape" in rest}
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/print-pdf", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "console":
+        path = "/api/agent/console?clear=1" if "--clear" in rest else "/api/agent/console"
+        code, body = http_req(CONTROL_URL, "GET", path)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "downloads":
+        code, body = http_req(CONTROL_URL, "GET", "/api/agent/downloads")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "clipboard":
+        if rest:
+            code, body = http_req(CONTROL_URL, "POST", "/api/agent/clipboard", {"text": rest[0]})
+        else:
+            code, body = http_req(CONTROL_URL, "GET", "/api/agent/clipboard")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "egress":
+        if not rest:
+            return 2
+        q = urllib.parse.urlencode({"host": rest[0]})
+        code, body = http_req(CONTROL_URL, "GET", f"/api/agent/egress?{q}")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "extract":
+        if not rest:
+            return 2
+        q = urllib.parse.urlencode({"path": rest[0]})
+        code, body = http_req(STUDIO_URL, "GET", f"/api/doc/extract?{q}")
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "convert":
+        if len(rest) < 2:
+            return 2
+        payload = {"path": rest[0], "target_format": rest[1]}
+        if len(rest) >= 3:
+            payload["output_path"] = rest[2]
+        code, body = http_req(STUDIO_URL, "POST", "/api/doc/convert", payload)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "mcp-list":
+        req = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        code, body = http_req(STUDIO_URL, "POST", "/mcp", req)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "mcp-call":
+        if not rest:
+            return 2
+        tool_name = rest[0]
+        tool_args = json.loads(rest[1]) if len(rest) >= 2 else {}
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": tool_args},
+        }
+        code, body = http_req(STUDIO_URL, "POST", "/mcp", req)
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    if cmd == "gpu":
+        js = (
+            "(function(){"
+            "  var c = document.createElement('canvas');"
+            "  var gl = c.getContext('webgl2') || c.getContext('webgl');"
+            "  if (!gl) return { webgl: false };"
+            "  var ext = gl.getExtension('WEBGL_debug_renderer_info');"
+            "  return {"
+            "    webgl: true,"
+            "    version: gl.getParameter(gl.VERSION),"
+            "    vendor: ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),"
+            "    renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),"
+            "    max_texture_size: gl.getParameter(gl.MAX_TEXTURE_SIZE),"
+            "    viewport_w: window.innerWidth,"
+            "    viewport_h: window.innerHeight,"
+            "    dpr: window.devicePixelRatio"
+            "  };"
+            "})();"
+        )
+        code, body = http_req(CONTROL_URL, "POST", "/api/agent/eval", {"script": js})
+        print_json_str(body)
+        return 0 if code == 200 else 1
+
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    usage()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

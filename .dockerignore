@@ -1,0 +1,26 @@
+# Keep Docker build context lean and fast
+.git
+.github
+.st
+.m8
+.aye_consciousness.m8
+*.patch
+Benchmarks
+blog-drafts
+ci_scripts
+music
+research
+site
+Sources
+Tests
+tests
+tools
+project*.yml
+core/target
+qt/qwave-qt
+Packages/QwaveKit/.build
+Packages/QwaveKit/Tests
+# Keep KaTeX + Mermaid markdown assets required by core/src/bin/qwave.rs include_str!/include_bytes!
+!Packages/QwaveKit/Sources/BrowserCore/Resources/markdown
+!docs/favicon.svg
+!README.md
